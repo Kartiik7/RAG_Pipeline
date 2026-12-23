@@ -164,7 +164,8 @@ async def test_neon_guest_session_lookup_and_purge(app_engine: AsyncEngine) -> N
                 )
             async with tenant_transaction(engine, tenant_id, user_id) as connection:
                 await connection.execute(
-                    "UPDATE workspaces SET created_at=:created,expires_at=:expired WHERE id=:tenant_id",
+                    "UPDATE workspaces SET created_at=:created, expires_at=:expired "
+                    "WHERE id=:tenant_id",
                     {
                         "created": now - timedelta(days=2),
                         "expired": now - timedelta(seconds=1),
