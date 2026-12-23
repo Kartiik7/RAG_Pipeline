@@ -66,6 +66,23 @@ Alembic reads only `DATABASE_ADMIN_URL`; it is not a runtime setting. `DATABASE_
 
 Use only the Neon `dev` branch in Singapore. Role provisioning and `alembic upgrade head` use the direct owner URL. Isolation tests use `NEON_POOLED_URL`'s host, database and parameters with the credentials replaced by `rag_app` and its password; no owner connection goes through the pooler. Neon checks are manual-gated and never run in CI. Prefer `verify-full`; report any fallback to `require` and its reason. Readiness wakes Neon, so uptime monitoring must call liveness only.
 
+Before Neon commands, load the four settings from the ignored `.env.local` into the current PowerShell process (this does not display their values):
+
+```powershell
+$neonSettings = @{}
+Get-Content .env.local | ForEach-Object {
+    if ($_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$') {
+        $neonSettings[$Matches[1]] = $Matches[2].Trim().Trim('"').Trim("'")
+    }
+}
+foreach ($name in @('DATABASE_ADMIN_URL', 'NEON_POOLED_URL', 'RAG_APP_PASSWORD', 'RAG_WORKER_PASSWORD')) {
+    if (-not $neonSettings[$name]) { throw "$name is missing from .env.local" }
+    [Environment]::SetEnvironmentVariable($name, $neonSettings[$name], 'Process')
+}
+```
+
+Use direct and pooled URLs copied from the same `dev` branch and database. Check that the admin hostname resolves before provisioning; if DNS lookup fails, refresh the connection details from the Neon `dev` branch and retry after the hostname resolves. Run `uv run --project backend python scripts/provision_roles.py` from the repository root only after this check succeeds.
+
 ## Health endpoints
 
 `GET /api/livez` performs no database I/O and is appropriate for uptime checks. `GET /api/readyz` runs `SELECT 1` with a short statement timeout and reports only `postgres: ok|down`; it may wake a suspended Neon compute instance.

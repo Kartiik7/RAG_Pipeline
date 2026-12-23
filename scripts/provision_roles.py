@@ -16,13 +16,29 @@ def required(name: str) -> str:
 
 def safe_failure_reason(error: Exception) -> str:
     if not isinstance(error, psycopg.OperationalError):
+        if isinstance(error, psycopg.Error):
+            sqlstate = error.sqlstate or "unknown SQLSTATE"
+            primary = error.diag.message_primary if error.diag else None
+            if primary:
+                return f"{type(error).__name__}: {primary} (SQLSTATE {sqlstate})"
+            return f"{type(error).__name__} (SQLSTATE {sqlstate})"
         return type(error).__name__
     message = str(error).casefold()
     if "password authentication failed" in message or "authentication failed" in message:
         return "OperationalError: server rejected credentials"
     if "certificate verify failed" in message or "certificate validation failed" in message:
         return "OperationalError: TLS certificate validation failed"
-    if "could not translate host name" in message or "name or service not known" in message:
+    if any(
+        fragment in message
+        for fragment in (
+            "could not translate host name",
+            "name or service not known",
+            "getaddrinfo failed",
+            "no such host is known",
+            "failed to resolve host",
+            "temporary failure in name resolution",
+        )
+    ):
         return "OperationalError: hostname lookup failed"
     if "timeout expired" in message or "connection timed out" in message:
         return "OperationalError: connection timed out"
@@ -40,7 +56,7 @@ def main() -> int:
         "rag_app": required("RAG_APP_PASSWORD"),
         "rag_worker": required("RAG_WORKER_PASSWORD"),
     }
-    with psycopg.connect(admin_url, prepare_threshold=None) as connection:
+    with psycopg.connect(admin_url, connect_timeout=10, prepare_threshold=None) as connection:
         with connection.cursor() as cursor:
             cursor.execute("SELECT current_database()")
             database = cursor.fetchone()[0]
@@ -52,8 +68,7 @@ def main() -> int:
                 exists = cursor.fetchone() is not None
                 if exists:
                     statement = sql.SQL(
-                        "ALTER ROLE {} WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE "
-                        "NOREPLICATION NOBYPASSRLS PASSWORD {}"
+                        "ALTER ROLE {} WITH LOGIN PASSWORD {}"
                     ).format(sql.Identifier(role), sql.Literal(password))
                 else:
                     statement = sql.SQL(
@@ -106,6 +121,11 @@ def main() -> int:
                     f"createrole={role[3]} replication={role[4]} bypassrls={role[5]} "
                     f"memberships={','.join(role[6]) or '(none)'}"
                 )
+                if any(role[1:6]) or role[6]:
+                    raise RuntimeError(
+                        f"{role[0]} has elevated role attributes or memberships; "
+                        "review and remove them with an authorized database owner."
+                    )
     return 0
 
 
