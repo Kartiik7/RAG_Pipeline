@@ -215,10 +215,13 @@ async def test_role_privileges_and_tenant_table_guard(engine: AsyncEngine) -> No
     async with engine.connect() as connection:
         role = (
             await connection.execute(
-                text("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user")
+                text(
+                    "SELECT current_user, rolsuper, rolbypassrls FROM pg_roles "
+                    "WHERE rolname = current_user"
+                )
             )
         ).one()
-        assert role == (False, False)
+        assert role == ("rag_app", False, False)
         assert not (
             await connection.execute(
                 text("SELECT has_schema_privilege(current_user, 'public', 'CREATE')")

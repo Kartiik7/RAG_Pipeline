@@ -7,6 +7,7 @@ import pytest_asyncio
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from rag_platform.core.config import Settings
@@ -65,11 +66,7 @@ async def test_neon_pooled_role_version_and_tenant_isolation(app_engine: AsyncEn
         )
         assert role == ("rag_app", False, False)
 
-    tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
-    async with system_transaction(app_engine) as connection:
-        await connection.execute(
-            "INSERT INTO users (id, kind) VALUES (:id, 'registered')", {"id": user_id}
-        )
+    tenant_id = uuid.uuid4()
     async with tenant_transaction(app_engine, tenant_id) as connection:
         await connection.execute(
             "INSERT INTO workspaces (id, kind, name) VALUES (:id, 'personal', 'neon-check')",
@@ -79,6 +76,7 @@ async def test_neon_pooled_role_version_and_tenant_isolation(app_engine: AsyncEn
         assert (await connection.execute("SELECT id FROM workspaces")).all() == []
     async with tenant_transaction(app_engine, tenant_id) as connection:
         assert (await connection.execute("SELECT id FROM workspaces")).all() == [(tenant_id,)]
+        await connection.execute("DELETE FROM workspaces WHERE id = :id", {"id": tenant_id})
 
 
 @pytest.mark.asyncio
@@ -106,5 +104,7 @@ async def test_neon_worker_role_is_restricted_through_pooler() -> None:
             ).one()
             assert role == ("rag_worker", False, False)
             assert await connection.scalar(text("SELECT 1")) == 1
+            with pytest.raises(DBAPIError):
+                await connection.execute(text("SELECT id FROM workspaces"))
     finally:
         await engine.dispose()
