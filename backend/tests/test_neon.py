@@ -1,21 +1,27 @@
+import hashlib
 import os
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
+from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from rag_platform.api.dependencies import purge_expired
 from rag_platform.core.config import Settings
 from rag_platform.db.engine import create_database_engine
 from rag_platform.db.transactions import (
     system_transaction,
     tenant_transaction,
+    user_transaction,
 )
+from rag_platform.main import create_app
 
 pytestmark = pytest.mark.neon
 
@@ -108,3 +114,62 @@ async def test_neon_worker_role_is_restricted_through_pooler() -> None:
                 await connection.execute(text("SELECT id FROM workspaces"))
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_neon_guest_session_lookup_and_purge(app_engine: AsyncEngine) -> None:
+    settings = Settings(
+        environment="test",
+        database_url=SecretStr(app_engine.url.render_as_string(hide_password=False)),
+        public_base_url="https://app.example",
+        database_pool_size=1,
+    )
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="https://app.example"
+        ) as client:
+            created = await client.post(
+                "/api/auth/guest", headers={"Origin": settings.public_base_url}
+            )
+            assert created.status_code == 201
+            token = created.cookies.get("__Host-rag_session")
+            assert token
+            assert (await client.get("/api/auth/session")).json()["authenticated"] is True
+
+            engine = app.state.engine
+            assert engine is not None
+            async with system_transaction(engine) as connection:
+                result = await connection.execute(
+                    "SELECT user_id FROM sessions WHERE token_hash=:hash",
+                    {"hash": hashlib.sha256(token.encode()).digest()},
+                )
+                user_id = result.scalar_one()
+            async with user_transaction(engine, user_id) as connection:
+                result = await connection.execute(
+                    "SELECT tenant_id FROM memberships WHERE user_id=:user_id",
+                    {"user_id": user_id},
+                )
+                tenant_id = result.scalar_one()
+
+            now = datetime.now(UTC)
+            async with system_transaction(engine) as connection:
+                await connection.execute(
+                    "UPDATE users SET created_at=:created,expires_at=:expired WHERE id=:user_id",
+                    {
+                        "created": now - timedelta(days=2),
+                        "expired": now - timedelta(seconds=1),
+                        "user_id": user_id,
+                    },
+                )
+            async with tenant_transaction(engine, tenant_id, user_id) as connection:
+                await connection.execute(
+                    "UPDATE workspaces SET created_at=:created,expires_at=:expired WHERE id=:tenant_id",
+                    {
+                        "created": now - timedelta(days=2),
+                        "expired": now - timedelta(seconds=1),
+                        "tenant_id": tenant_id,
+                    },
+                )
+            assert await purge_expired(engine, now=now) == 1
+            assert (await client.get("/api/auth/session")).json()["authenticated"] is False
