@@ -42,6 +42,7 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 asyncio_mode = "strict"
 asyncio_default_fixture_loop_scope = "function"
+addopts = "--tb=short"
 markers = [
     "unit: tests without external services",
     "db: tests requiring local PostgreSQL",
