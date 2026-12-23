@@ -7,10 +7,10 @@ import pytest_asyncio
 from fastapi import FastAPI
 from fastapi.responses import StreamingResponse
 from httpx import ASGITransport, AsyncClient
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, SecretStr, ValidationError
 from starlette.types import Message, Scope
 
-from rag_platform.core.config import Settings
+from rag_platform.core.config import Environment, Settings
 from rag_platform.core.request_context import RequestContextMiddleware
 from rag_platform.main import create_app
 
@@ -43,6 +43,25 @@ def test_invalid_settings_fail_validation(field: str, value: str) -> None:
         Settings.model_validate({field: value})
 
 
+def test_database_settings_require_url_and_mask_it() -> None:
+    with pytest.raises(ValidationError):
+        Settings(environment="local")
+
+    settings = Settings(
+        environment="local",
+        database_url=SecretStr("postgresql+psycopg://private:secret@localhost/db"),
+    )
+    assert "secret" not in repr(settings)
+
+
+def test_production_database_requires_secure_sslmode() -> None:
+    with pytest.raises(ValidationError):
+        Settings(
+            environment="production",
+            database_url=SecretStr("postgresql+psycopg://user:pass@db.example/app?sslmode=disable"),
+        )
+
+
 @pytest.mark.asyncio
 async def test_liveness_returns_version_and_fresh_server_request_ids() -> None:
     app = create_app(Settings(environment="test", app_version="1.2.3"))
@@ -60,6 +79,18 @@ async def test_liveness_returns_version_and_fresh_server_request_ids() -> None:
     assert first.json() == {"status": "ok", "version": "1.2.3"}
     assert first_request_id != "client-value"
     assert first_request_id != second_request_id
+
+
+@pytest.mark.asyncio
+async def test_readiness_without_database_is_generic_and_liveness_stays_available() -> None:
+    transport = ASGITransport(app=create_app(Settings(environment="test")))
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        ready = await client.get("/api/readyz")
+        live = await client.get("/api/livez")
+
+    assert ready.status_code == 503
+    assert ready.json() == {"status": "unavailable", "checks": {"postgres": "down"}}
+    assert live.status_code == 200
 
 
 @pytest.mark.parametrize(
@@ -164,8 +195,13 @@ async def test_access_logs_are_json_and_omit_query_and_header_values(
 
 @pytest.mark.parametrize("environment", ["local", "test"])
 @pytest.mark.asyncio
-async def test_interactive_docs_are_available_outside_production(environment: str) -> None:
-    app = create_app(Settings.model_validate({"environment": environment}))
+async def test_interactive_docs_are_available_outside_production(environment: Environment) -> None:
+    app = create_app(
+        Settings(
+            environment=environment,
+            database_url=SecretStr("postgresql+psycopg://user:pass@localhost/db"),
+        )
+    )
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         assert (await client.get("/api/docs")).status_code == 200
@@ -174,7 +210,16 @@ async def test_interactive_docs_are_available_outside_production(environment: st
 
 @pytest.mark.asyncio
 async def test_production_disables_docs_and_openapi() -> None:
-    transport = ASGITransport(app=create_app(Settings(environment="production")))
+    transport = ASGITransport(
+        app=create_app(
+            Settings(
+                environment="production",
+                database_url=SecretStr(
+                    "postgresql+psycopg://user:pass@localhost/db?sslmode=require"
+                ),
+            )
+        )
+    )
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         assert (await client.get("/api/docs")).status_code == 404
         assert (await client.get("/api/openapi.json")).status_code == 404
