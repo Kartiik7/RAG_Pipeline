@@ -51,7 +51,8 @@ def test_database_settings_require_url_and_mask_it() -> None:
         environment="local",
         database_url=SecretStr("postgresql+psycopg://private:secret@localhost/db"),
     )
-    assert "secret" not in repr(settings)
+    assert "private" not in repr(settings)
+    assert "postgresql+psycopg" not in repr(settings)
 
 
 def test_production_database_requires_secure_sslmode() -> None:
@@ -60,6 +61,33 @@ def test_production_database_requires_secure_sslmode() -> None:
             environment="production",
             database_url=SecretStr("postgresql+psycopg://user:pass@db.example/app?sslmode=disable"),
         )
+
+
+def test_auth_settings_validate_provider_and_public_origin() -> None:
+    settings = Settings(environment="test")
+    assert settings.public_base_url == "http://localhost:8000"
+    assert settings.enabled_providers == ()
+    assert settings.registered_session_absolute_seconds == 14 * 24 * 60 * 60
+    assert settings.registered_session_idle_seconds == 3 * 24 * 60 * 60
+    assert settings.guest_session_absolute_seconds == 24 * 60 * 60
+
+    configured = Settings(
+        environment="production",
+        database_url=SecretStr("postgresql+psycopg://user:pass@db.example/app?sslmode=require"),
+        public_base_url="https://app.example/",
+        google_client_id="google-client",
+        google_client_secret=SecretStr("test-provider-secret"),
+        trusted_proxy_cidrs="10.0.0.0/8, 2001:db8::/32",
+    )
+    assert configured.public_base_url == "https://app.example"
+    assert configured.enabled_providers == ("google",)
+    assert len(configured.trusted_proxy_networks) == 2
+
+
+@pytest.mark.parametrize("origin", ["https://app.example/path", "https://app.example?x=1"])
+def test_public_base_url_rejects_non_origin(origin: str) -> None:
+    with pytest.raises(ValidationError):
+        Settings(environment="local", public_base_url=origin)
 
 
 @pytest.mark.asyncio
@@ -91,6 +119,48 @@ async def test_readiness_without_database_is_generic_and_liveness_stays_availabl
     assert ready.status_code == 503
     assert ready.json() == {"status": "unavailable", "checks": {"postgres": "down"}}
     assert live.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_session_without_cookie_is_anonymous_even_when_database_is_down() -> None:
+    async with AsyncClient(
+        transport=ASGITransport(app=create_app(Settings(environment="test"))),
+        base_url="http://testserver",
+    ) as client:
+        response = await client.get("/api/auth/session")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "authenticated": False,
+        "providers": [],
+        "guest_enabled": True,
+    }
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_auth_disabled_provider_is_generic_and_uncacheable() -> None:
+    async with AsyncClient(
+        transport=ASGITransport(app=create_app(Settings(environment="test"))),
+        base_url="http://testserver",
+    ) as client:
+        response = await client.get("/api/auth/google/login")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "provider_unavailable"
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.asyncio
+async def test_guest_creation_rejects_foreign_origin_before_database_access() -> None:
+    async with AsyncClient(
+        transport=ASGITransport(app=create_app(Settings(environment="test"))),
+        base_url="http://testserver",
+    ) as client:
+        response = await client.post("/api/auth/guest", headers={"Origin": "https://evil.example"})
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "origin_rejected"
 
 
 @pytest.mark.parametrize(
@@ -217,6 +287,9 @@ async def test_production_disables_docs_and_openapi() -> None:
                 database_url=SecretStr(
                     "postgresql+psycopg://user:pass@localhost/db?sslmode=require"
                 ),
+                public_base_url="https://app.example",
+                google_client_id="google-client",
+                google_client_secret=SecretStr("test-provider-secret"),
             )
         )
     )
