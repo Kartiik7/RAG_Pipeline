@@ -122,6 +122,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    op.execute("DROP POLICY workspaces_select ON workspaces")
     op.execute("DROP TABLE memberships")
     op.execute("DROP TABLE workspaces")
     op.execute("DROP TABLE identities")
