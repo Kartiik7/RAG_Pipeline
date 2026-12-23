@@ -43,13 +43,18 @@ async def engine(test_database_url: str) -> AsyncIterator[AsyncEngine]:
 def test_database_url() -> Iterator[str]:
     admin_url_text = os.environ.get("DATABASE_ADMIN_URL")
     app_url_text = os.environ.get("DATABASE_URL")
-    if not admin_url_text or not app_url_text:
+    app_password = os.environ.get("RAG_APP_PASSWORD")
+    if not admin_url_text or not app_url_text or not app_password:
         if os.environ.get("REQUIRE_DB_TESTS") == "1":
-            pytest.fail("DATABASE_ADMIN_URL and DATABASE_URL are required for db tests.")
+            pytest.fail(
+                "DATABASE_ADMIN_URL, DATABASE_URL, and RAG_APP_PASSWORD are required for db tests."
+            )
         pytest.skip("Local database URLs are not configured.")
 
     admin_url = make_url(admin_url_text)
     app_url = make_url(app_url_text)
+    if app_url.password != app_password:
+        pytest.fail("DATABASE_URL credentials do not match RAG_APP_PASSWORD.")
     local_hosts = {"localhost", "127.0.0.1", "::1"}
     if admin_url.host not in local_hosts or app_url.host not in local_hosts:
         pytest.fail("db tests accept only a local PostgreSQL connection.")

@@ -44,7 +44,13 @@ Any table with a `tenant_id` column must receive `ENABLE ROW LEVEL SECURITY`, `F
    }
    ```
 
-4. From the repository root, run `python scripts/provision_roles.py`. The script rotates both role passwords and reports role attributes without printing passwords. Make sure `DATABASE_URL` contains the same app password as `RAG_APP_PASSWORD`.
+4. From the repository root, run `python scripts/provision_roles.py`. The script rotates both role passwords and reports role attributes without printing passwords. Make sure `DATABASE_URL` contains the same app password as `RAG_APP_PASSWORD`; use a URL-safe password or percent-encode special characters in the URL. You can check the match without displaying either value:
+
+   ```powershell
+   uv run --project backend python -c "import os; from sqlalchemy.engine import make_url; print(make_url(os.environ['DATABASE_URL']).password == os.environ['RAG_APP_PASSWORD'])"
+   ```
+
+   This must print `True` before running the tests.
 5. From `backend`, run `uv run alembic upgrade head` (admin URL). To require database tests instead of allowing skips, run:
 
    ```powershell
