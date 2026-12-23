@@ -1,0 +1,232 @@
+import json
+import uuid
+from collections.abc import AsyncIterator
+
+import pytest
+import pytest_asyncio
+from fastapi import FastAPI
+from fastapi.responses import StreamingResponse
+from httpx import ASGITransport, AsyncClient
+from pydantic import BaseModel, Field, ValidationError
+from starlette.types import Message, Scope
+
+from rag_platform.core.config import Settings
+from rag_platform.core.request_context import RequestContextMiddleware
+from rag_platform.main import create_app
+
+
+@pytest_asyncio.fixture
+async def client() -> AsyncIterator[AsyncClient]:
+    transport = ASGITransport(app=create_app(Settings(environment="test")))
+    async with AsyncClient(transport=transport, base_url="http://testserver") as test_client:
+        yield test_client
+
+
+def test_settings_load_environment_variables(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ENVIRONMENT", "test")
+    monkeypatch.setenv("LOG_LEVEL", "WARNING")
+    monkeypatch.setenv("APP_VERSION", "1.2.3")
+
+    settings = Settings()
+
+    assert settings.environment == "test"
+    assert settings.log_level == "WARNING"
+    assert settings.app_version == "1.2.3"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("environment", "invalid"), ("log_level", "TRACE")],
+)
+def test_invalid_settings_fail_validation(field: str, value: str) -> None:
+    with pytest.raises(ValidationError):
+        Settings.model_validate({field: value})
+
+
+@pytest.mark.asyncio
+async def test_liveness_returns_version_and_fresh_server_request_ids() -> None:
+    app = create_app(Settings(environment="test", app_version="1.2.3"))
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        first = await client.get("/api/livez", headers={"X-Request-ID": "client-value"})
+        second = await client.get("/api/livez")
+
+    first_request_id = first.headers["x-request-id"]
+    second_request_id = second.headers["x-request-id"]
+    uuid.UUID(hex=first_request_id)
+    uuid.UUID(hex=second_request_id)
+
+    assert first.status_code == 200
+    assert first.json() == {"status": "ok", "version": "1.2.3"}
+    assert first_request_id != "client-value"
+    assert first_request_id != second_request_id
+
+
+@pytest.mark.parametrize(
+    ("method", "path", "status_code", "error_code"),
+    [
+        ("GET", "/api/missing", 404, "not_found"),
+        ("POST", "/api/livez", 405, "method_not_allowed"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_http_errors_use_error_envelope(
+    client: AsyncClient,
+    method: str,
+    path: str,
+    status_code: int,
+    error_code: str,
+) -> None:
+    response = await client.request(method, path)
+
+    assert response.status_code == status_code
+    assert response.json()["error"]["code"] == error_code
+    assert response.json()["error"]["request_id"] == response.headers["x-request-id"]
+
+
+@pytest.mark.asyncio
+async def test_validation_error_lists_safe_field_details() -> None:
+    app = create_app(Settings(environment="test"))
+
+    class Payload(BaseModel):
+        value: str = Field(strict=True)
+
+    @app.post("/api/test-validation")
+    async def validate_payload(payload: Payload) -> dict[str, str]:
+        return {"value": payload.value}
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.post("/api/test-validation", json={"value": 987654321})
+
+    body = response.text
+    error = response.json()["error"]
+    assert response.status_code == 422
+    assert error["code"] == "validation_error"
+    assert error["request_id"] == response.headers["x-request-id"]
+    assert error["details"] == [{"location": ["body", "value"], "reason": "Expected a string."}]
+    assert "987654321" not in body
+
+
+@pytest.mark.asyncio
+async def test_unhandled_exception_is_generic_response_with_stack_trace_in_logs(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    app = create_app(Settings(environment="test"))
+
+    @app.get("/api/test-failure")
+    async def fail() -> None:
+        raise RuntimeError("private exception detail")
+
+    transport = ASGITransport(app=app, raise_app_exceptions=False)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.get("/api/test-failure")
+
+    assert response.status_code == 500
+    assert response.json()["error"]["code"] == "internal_error"
+    assert response.json()["error"]["message"] == "An internal error occurred."
+    assert response.json()["error"]["request_id"] == response.headers["x-request-id"]
+    assert "private exception detail" not in response.text
+
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line]
+    exception_record = next(
+        record for record in records if record["logger"] == "rag_platform.errors"
+    )
+    assert exception_record["request_id"] == response.headers["x-request-id"]
+    assert "RuntimeError: private exception detail" in exception_record["exception"]
+
+
+@pytest.mark.asyncio
+async def test_access_logs_are_json_and_omit_query_and_header_values(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    app = create_app(Settings(environment="test"))
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        response = await client.get(
+            "/api/livez?query-secret=not-for-logs",
+            headers={"X-Private-Header": "header-secret"},
+        )
+
+    output = capsys.readouterr().out
+    records = [json.loads(line) for line in output.splitlines() if line]
+    access_record = next(record for record in records if record["logger"] == "rag_platform.access")
+
+    assert access_record["request_id"] == response.headers["x-request-id"]
+    assert access_record["extra"]["method"] == "GET"
+    assert access_record["extra"]["route"] == "/api/livez"
+    assert access_record["extra"]["status_code"] == 200
+    assert "duration_ms" in access_record["extra"]
+    assert "query-secret" not in output
+    assert "not-for-logs" not in output
+    assert "header-secret" not in output
+
+
+@pytest.mark.parametrize("environment", ["local", "test"])
+@pytest.mark.asyncio
+async def test_interactive_docs_are_available_outside_production(environment: str) -> None:
+    app = create_app(Settings.model_validate({"environment": environment}))
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        assert (await client.get("/api/docs")).status_code == 200
+        assert (await client.get("/api/openapi.json")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_production_disables_docs_and_openapi() -> None:
+    transport = ASGITransport(app=create_app(Settings(environment="production")))
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
+        assert (await client.get("/api/docs")).status_code == 404
+        assert (await client.get("/api/openapi.json")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_request_middleware_preserves_streaming_chunks() -> None:
+    test_app = FastAPI()
+
+    @test_app.get("/stream")
+    async def stream() -> StreamingResponse:
+        async def chunks() -> AsyncIterator[bytes]:
+            yield b"first"
+            yield b"second"
+
+        return StreamingResponse(chunks())
+
+    scope: Scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/stream",
+        "raw_path": b"/stream",
+        "query_string": b"private=value",
+        "root_path": "",
+        "headers": [],
+        "client": ("testclient", 50000),
+        "server": ("testserver", 80),
+    }
+    sent: list[Message] = []
+    request_sent = False
+
+    async def receive() -> Message:
+        nonlocal request_sent
+        if not request_sent:
+            request_sent = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    middleware = RequestContextMiddleware(test_app)
+    await middleware(scope, receive, send)
+
+    body_chunks = [
+        message["body"]
+        for message in sent
+        if message["type"] == "http.response.body" and message.get("body")
+    ]
+    assert body_chunks == [b"first", b"second"]
+    response_start = next(message for message in sent if message["type"] == "http.response.start")
+    assert any(header[0] == b"x-request-id" for header in response_start["headers"])
