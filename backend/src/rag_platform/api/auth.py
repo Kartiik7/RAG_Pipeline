@@ -363,7 +363,7 @@ def create_auth_router(
             )
             if result.scalar_one_or_none() is None:
                 raise ApiError(
-                    "guest_limit_reached",
+                    "quota_exceeded",
                     "Guest access is temporarily unavailable.",
                     status_code=429,
                 )
