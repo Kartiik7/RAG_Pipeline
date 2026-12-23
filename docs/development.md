@@ -26,8 +26,18 @@ Copy-Item .env.example .env
 | `POSTGRES_USER` | Compose/PostgreSQL | Local database user |
 | `POSTGRES_PASSWORD` | Compose/PostgreSQL | Local database password; use a random local value |
 | `QDRANT_API_KEY` | Compose/Qdrant | Local Qdrant API key; use a random local value |
+| `DATABASE_URL` | API | `rag_app` PostgreSQL connection; keep credentials local |
+| `DATABASE_ADMIN_URL` | Provisioning and Alembic | Direct owner connection; never configure this on the API |
+| `RAG_APP_PASSWORD`, `RAG_WORKER_PASSWORD` | Role provisioning | Local role passwords; generated or rotated locally |
+| `NEON_POOLED_URL` | Neon tests | Pooled URL template for the Neon `dev` branch |
+| `DATABASE_POOL_SIZE`, `DATABASE_MAX_OVERFLOW` | API | SQLAlchemy pool sizing |
+| `DATABASE_POOL_TIMEOUT_SECONDS`, `DATABASE_CONNECT_TIMEOUT_SECONDS` | API | Pool checkout and connection timeouts |
 
 The API reads its settings from process environment variables. Docker Compose reads the root `.env` file automatically. Do not commit `.env` or use real credentials in `.env.example`.
+
+## Database setup (Phase 2)
+
+Keep `DATABASE_ADMIN_URL` out of the API process. The owner connection is for role provisioning and Alembic only; runtime connections use `DATABASE_URL` as `rag_app`. See [Database foundation](database.md) for role setup, migrations, RLS and Neon steps. The readiness route wakes PostgreSQL, so uptime monitors must use `/api/livez` only.
 
 ## Backend setup and checks
 

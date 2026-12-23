@@ -1,8 +1,12 @@
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from rag_platform.api.routes import create_api_router
@@ -12,6 +16,7 @@ from rag_platform.core.request_context import (
     configure_logging,
     request_id_var,
 )
+from rag_platform.db.engine import create_database_engine
 
 
 def _error(
@@ -54,6 +59,14 @@ def _validation_details(exc: RequestValidationError) -> list[dict[str, Any]]:
 
 def create_app(settings: Settings) -> FastAPI:
     configure_logging(settings.log_level)
+    engine = create_database_engine(settings)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        yield
+        if engine is not None:
+            await engine.dispose()
+
     # The frontend and API use the same origin, so CORS middleware is unnecessary.
     app = FastAPI(
         title="RAG Document Intelligence Platform",
@@ -61,9 +74,10 @@ def create_app(settings: Settings) -> FastAPI:
         docs_url="/api/docs" if settings.api_docs_enabled else None,
         redoc_url=None,
         openapi_url="/api/openapi.json" if settings.api_docs_enabled else None,
+        lifespan=lifespan,
     )
     app.add_middleware(RequestContextMiddleware)
-    app.include_router(create_api_router(settings))
+    app.include_router(create_api_router(settings, engine))
 
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(
@@ -89,6 +103,15 @@ def create_app(settings: Settings) -> FastAPI:
             422,
             details=_validation_details(exc),
         )
+
+    @app.exception_handler(DBAPIError)
+    @app.exception_handler(SQLAlchemyTimeoutError)
+    async def database_unavailable_handler(
+        request: Request,
+        exc: Exception,
+    ) -> JSONResponse:
+        del request, exc
+        return _error("service_unavailable", "The service is temporarily unavailable.", 503)
 
     return app
 

@@ -5,12 +5,15 @@ description = "Foundation for a multi-tenant RAG document intelligence platform.
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi==0.165.2",
+    "psycopg[binary]==3.3.9",
     "pydantic-settings==2.16.4",
+    "sqlalchemy==2.0.59",
     "uvicorn==0.56.0",
 ]
 
 [dependency-groups]
 dev = [
+    "alembic==1.20.1",
     "httpx==0.29.0",
     "mypy==2.4.1",
     "pytest==9.2.0",
@@ -39,3 +42,9 @@ testpaths = ["tests"]
 pythonpath = ["src"]
 asyncio_mode = "strict"
 asyncio_default_fixture_loop_scope = "function"
+addopts = "--tb=short"
+markers = [
+    "unit: tests without external services",
+    "db: tests requiring local PostgreSQL",
+    "neon: tests requiring the Neon dev branch",
+]
