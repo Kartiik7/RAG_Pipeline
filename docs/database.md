@@ -30,9 +30,29 @@ Any table with a `tenant_id` column must receive `ENABLE ROW LEVEL SECURITY`, `F
 
 1. Copy `.env.example` to `.env` and set local random values. Set `DATABASE_ADMIN_URL` to the Compose owner directly and `DATABASE_URL` to `rag_app` on `127.0.0.1:5432`. Keep both out of chat and version control.
 2. Start PostgreSQL with `docker compose up -d postgres`.
-3. From the repository root, run `python scripts/provision_roles.py` with `DATABASE_ADMIN_URL`, `RAG_APP_PASSWORD` and `RAG_WORKER_PASSWORD` available in the process environment. The script rotates passwords on each run and reports role attributes without printing passwords.
-4. From `backend`, run `uv run alembic upgrade head` (admin URL), then `uv run pytest -m db` (application URL).
-5. Migration reversibility can be checked with `uv run alembic downgrade base` then `uv run alembic upgrade head`.
+3. In PowerShell at the repository root, load only the database settings into the current process without printing them:
+
+   ```powershell
+   $localSettings = @{}
+   Get-Content .env | ForEach-Object {
+       if ($_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$') {
+           $localSettings[$Matches[1]] = $Matches[2].Trim().Trim('"').Trim("'")
+       }
+   }
+   foreach ($name in @('DATABASE_ADMIN_URL', 'DATABASE_URL', 'RAG_APP_PASSWORD', 'RAG_WORKER_PASSWORD')) {
+       [Environment]::SetEnvironmentVariable($name, $localSettings[$name], 'Process')
+   }
+   ```
+
+4. From the repository root, run `python scripts/provision_roles.py`. The script rotates both role passwords and reports role attributes without printing passwords. Make sure `DATABASE_URL` contains the same app password as `RAG_APP_PASSWORD`.
+5. From `backend`, run `uv run alembic upgrade head` (admin URL). To require database tests instead of allowing skips, run:
+
+   ```powershell
+   $env:REQUIRE_DB_TESTS = '1'
+   uv run pytest -m db -rs -p no:cacheprovider
+   ```
+
+6. Migration reversibility can be checked with `uv run alembic downgrade base` then `uv run alembic upgrade head`.
 
 Alembic reads only `DATABASE_ADMIN_URL`; it is not a runtime setting. `DATABASE_URL` must use `postgresql+psycopg://`. Production requires `sslmode=require`, `verify-ca` or `verify-full`.
 
