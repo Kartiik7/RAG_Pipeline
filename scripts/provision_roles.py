@@ -14,6 +14,23 @@ def required(name: str) -> str:
     return value
 
 
+def safe_failure_reason(error: Exception) -> str:
+    if not isinstance(error, psycopg.OperationalError):
+        return type(error).__name__
+    message = str(error).casefold()
+    if "password authentication failed" in message or "authentication failed" in message:
+        return "OperationalError: server rejected credentials"
+    if "certificate verify failed" in message or "certificate validation failed" in message:
+        return "OperationalError: TLS certificate validation failed"
+    if "could not translate host name" in message or "name or service not known" in message:
+        return "OperationalError: hostname lookup failed"
+    if "timeout expired" in message or "connection timed out" in message:
+        return "OperationalError: connection timed out"
+    if "connection refused" in message:
+        return "OperationalError: connection refused"
+    return "OperationalError: connection failed; check endpoint and network access"
+
+
 def main() -> int:
     admin_url = required("DATABASE_ADMIN_URL")
     if admin_url.startswith("postgresql+psycopg://"):
@@ -96,5 +113,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception as exc:
-        print(f"Role provisioning failed: {type(exc).__name__}.", file=sys.stderr)
+        print(f"Role provisioning failed: {safe_failure_reason(exc)}.", file=sys.stderr)
         raise SystemExit(1) from None
