@@ -4,7 +4,7 @@ import hashlib
 import os
 import uuid
 from collections.abc import AsyncIterator, Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -206,6 +206,9 @@ async def test_guest_session_creation_session_lookup_and_csrf_logout(
             assert session.status_code == 200
             assert session.json()["authenticated"] is True
             csrf = session.json()["csrf_token"]
+            client.cookies.set("rag_session", cookie[:-1] + ("A" if cookie[-1] != "A" else "B"))
+            assert (await client.get("/api/auth/session")).json()["authenticated"] is False
+            client.cookies.set("rag_session", cookie)
             denied = await client.post(
                 "/api/auth/logout", headers={"Origin": settings.public_base_url}
             )
@@ -529,6 +532,59 @@ async def test_quota_upsert_is_atomic_and_enforces_exact_limit(engine: AsyncEngi
         *(consume_quota(engine, "global", "unit-test", 5) for _ in range(12))
     )
     assert sum(results) == 5
+    first_day = date(2026, 12, 23)
+    next_day = first_day + timedelta(days=1)
+    assert await consume_quota(engine, "user:rollover", "questions", 1, today=first_day)
+    assert not await consume_quota(engine, "user:rollover", "questions", 1, today=first_day)
+    assert await consume_quota(engine, "user:rollover", "questions", 1, today=next_day)
+    assert not await consume_quota(engine, "user:rollover", "questions", 1, today=next_day)
+
+
+@pytest.mark.asyncio
+async def test_guest_global_cap_rolls_back_user_workspace_membership_and_session(
+    test_database_url: str,
+) -> None:
+    settings = Settings(
+        environment="local",
+        database_url=SecretStr(test_database_url),
+        guest_sessions_global_per_day=1,
+    )
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        engine = app.state.engine
+        assert engine is not None
+        today = datetime.now(UTC).date()
+        async with system_transaction(engine) as connection:
+            await connection.execute(
+                "INSERT INTO quota_usage(subject,quota_name,window_start,count) "
+                "VALUES ('global','guest_sessions',:day,1) "
+                "ON CONFLICT(subject,quota_name,window_start) DO UPDATE SET count=1",
+                {"day": today},
+            )
+            before = (
+                await connection.execute(
+                    "SELECT (SELECT count(*) FROM users WHERE kind='guest'), "
+                    "(SELECT count(*) FROM workspaces WHERE kind='guest'), "
+                    "(SELECT count(*) FROM sessions)"
+                )
+            ).one()
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost:8000"
+        ) as client:
+            response = await client.post(
+                "/api/auth/guest", headers={"Origin": settings.public_base_url}
+            )
+        assert response.status_code == 429
+        assert response.json()["error"]["code"] == "quota_exceeded"
+        async with system_transaction(engine) as connection:
+            after = (
+                await connection.execute(
+                    "SELECT (SELECT count(*) FROM users WHERE kind='guest'), "
+                    "(SELECT count(*) FROM workspaces WHERE kind='guest'), "
+                    "(SELECT count(*) FROM sessions)"
+                )
+            ).one()
+        assert after == before
 
 
 @pytest.mark.asyncio

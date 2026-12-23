@@ -167,6 +167,21 @@ async def test_guest_creation_rejects_foreign_origin_before_database_access() ->
     assert response.json()["error"]["code"] == "origin_rejected"
 
 
+@pytest.mark.asyncio
+async def test_guest_creation_rejects_cross_site_fetch_before_database_access() -> None:
+    async with AsyncClient(
+        transport=ASGITransport(app=create_app(Settings(environment="test"))),
+        base_url="http://localhost:8000",
+    ) as client:
+        response = await client.post(
+            "/api/auth/guest",
+            headers={"Origin": "http://localhost:8000", "Sec-Fetch-Site": "cross-site"},
+        )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "origin_rejected"
+
+
 @pytest.mark.parametrize(
     ("method", "path", "status_code", "error_code"),
     [
