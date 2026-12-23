@@ -43,7 +43,8 @@ def test_invalid_settings_fail_validation(field: str, value: str) -> None:
         Settings.model_validate({field: value})
 
 
-def test_database_settings_require_url_and_mask_it() -> None:
+def test_database_settings_require_url_and_mask_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     with pytest.raises(ValidationError):
         Settings(environment="local")
 
@@ -110,7 +111,10 @@ async def test_liveness_returns_version_and_fresh_server_request_ids() -> None:
 
 
 @pytest.mark.asyncio
-async def test_readiness_without_database_is_generic_and_liveness_stays_available() -> None:
+async def test_readiness_without_database_is_generic_and_liveness_stays_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     transport = ASGITransport(app=create_app(Settings(environment="test")))
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         ready = await client.get("/api/readyz")
