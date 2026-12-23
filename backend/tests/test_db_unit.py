@@ -3,9 +3,21 @@ from typing import Any, cast
 import pytest
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from rag_platform.db.guards import (
+    IDENTITY_EXCEPTION_TABLES,
+    TENANT_ROOT_TABLES,
+    unclassified_unscoped_tables,
+)
 from rag_platform.db.transactions import _check_rls_role, tenant_transaction
 
 pytestmark = pytest.mark.unit
+
+
+def test_unscoped_guard_requires_an_explicit_identity_or_tenant_root_classification() -> None:
+    assert unclassified_unscoped_tables([*IDENTITY_EXCEPTION_TABLES, *TENANT_ROOT_TABLES]) == []
+    assert unclassified_unscoped_tables([*IDENTITY_EXCEPTION_TABLES, "future_table"]) == [
+        "future_table"
+    ]
 
 
 class _RoleResult:

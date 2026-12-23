@@ -19,3 +19,4 @@ Do not rewrite an accepted decision: add a new record that supersedes it. Provis
 | [0013](0013-v1-scope.md) | Version 1 scope | Accepted |
 | [0014](0014-oci-object-storage.md) | OCI Object Storage | Accepted |
 | [0015](0015-database-access-toolchain.md) | Database access toolchain | Accepted |
+| [0016](0016-authentication-and-session-design.md) | Authentication and session design | Accepted |
