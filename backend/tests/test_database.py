@@ -405,6 +405,60 @@ async def test_oauth_callback_rejects_missing_binding_wrong_state_provider_and_e
 
 
 @pytest.mark.asyncio
+async def test_concurrent_first_oauth_logins_create_one_identity_and_user(
+    test_database_url: str,
+) -> None:
+    def provider_response(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(200, json={"access_token": "short-lived-provider-token"})
+        return httpx.Response(200, json={"sub": "concurrent-subject", "name": "Concurrent User"})
+
+    settings = Settings(
+        environment="local",
+        database_url=SecretStr(test_database_url),
+        google_client_id="test-google-client",
+        google_client_secret=SecretStr("test-google-secret"),
+    )
+    app = create_app(settings, provider_transport=httpx.MockTransport(provider_response))
+    async with app.router.lifespan_context(app):
+        async with (
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://localhost:8000"
+            ) as first,
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://localhost:8000"
+            ) as second,
+        ):
+            logins = await asyncio.gather(
+                first.get("/api/auth/google/login"), second.get("/api/auth/google/login")
+            )
+            states = [
+                parse_qs(urlparse(item.headers["location"]).query)["state"][0] for item in logins
+            ]
+            callbacks = await asyncio.gather(
+                first.get(
+                    "/api/auth/google/callback",
+                    params={"code": "concurrent-one", "state": states[0]},
+                    follow_redirects=False,
+                ),
+                second.get(
+                    "/api/auth/google/callback",
+                    params={"code": "concurrent-two", "state": states[1]},
+                    follow_redirects=False,
+                ),
+            )
+            assert [response.status_code for response in callbacks] == [303, 303]
+        engine = app.state.engine
+        assert engine is not None
+        async with system_transaction(engine) as connection:
+            result = await connection.execute(
+                "SELECT count(DISTINCT user_id), count(*) FROM identities "
+                "WHERE provider='google' AND subject='concurrent-subject'"
+            )
+            assert result.one() == (1, 1)
+
+
+@pytest.mark.asyncio
 async def test_registered_session_enforces_idle_and_absolute_expiry_and_throttles_touch(
     test_database_url: str,
 ) -> None:
