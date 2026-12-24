@@ -1,12 +1,19 @@
+import asyncio
+import base64
+import hashlib
 import os
 import uuid
 from collections.abc import AsyncIterator, Iterator
+from datetime import UTC, date, datetime, timedelta
+from urllib.parse import parse_qs, urlparse
 
+import httpx
 import psycopg
 import pytest
 import pytest_asyncio
 from alembic import command
 from alembic.config import Config
+from httpx import ASGITransport, AsyncClient
 from psycopg import sql
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -14,14 +21,22 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from rag_platform.api.dependencies import Principal, consume_quota, purge_expired, resolve_tenant
 from rag_platform.core.config import Settings
+from rag_platform.core.errors import ApiError
 from rag_platform.db.engine import create_database_engine
-from rag_platform.db.guards import tenant_table_violations
+from rag_platform.db.guards import (
+    IDENTITY_EXCEPTION_TABLES,
+    TENANT_ROOT_TABLES,
+    tenant_table_violations,
+    unclassified_unscoped_tables,
+)
 from rag_platform.db.transactions import (
     system_transaction,
     tenant_transaction,
     user_transaction,
 )
+from rag_platform.main import create_app
 
 pytestmark = pytest.mark.db
 
@@ -78,7 +93,10 @@ def test_database_url() -> Iterator[str]:
         hide_password=False
     )
     try:
-        command.upgrade(Config("alembic.ini"), "head")
+        migration_config = Config("alembic.ini")
+        command.upgrade(migration_config, "head")
+        command.downgrade(migration_config, "base")
+        command.upgrade(migration_config, "head")
     finally:
         if previous_admin is None:
             os.environ.pop("DATABASE_ADMIN_URL", None)
@@ -92,6 +110,38 @@ def test_database_url() -> Iterator[str]:
             conn.execute(
                 sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(database_name))
             )
+
+
+def test_alembic_upgrade_head_is_idempotent(test_database_url: str) -> None:
+    app_url = make_url(test_database_url)
+    admin_url = make_url(os.environ["DATABASE_ADMIN_URL"]).set(
+        drivername="postgresql", database=app_url.database
+    )
+    migration_config = Config("alembic.ini")
+    with psycopg.connect(
+        admin_url.render_as_string(hide_password=False), prepare_threshold=None
+    ) as conn:
+        before = conn.execute(
+            "SELECT (SELECT version_num FROM alembic_version), "
+            "(SELECT count(*) FROM pg_tables WHERE schemaname='public')"
+        ).fetchone()
+    previous_admin_url = os.environ.get("DATABASE_ADMIN_URL")
+    os.environ["DATABASE_ADMIN_URL"] = admin_url.render_as_string(hide_password=False)
+    try:
+        command.upgrade(migration_config, "head")
+    finally:
+        if previous_admin_url is None:
+            os.environ.pop("DATABASE_ADMIN_URL", None)
+        else:
+            os.environ["DATABASE_ADMIN_URL"] = previous_admin_url
+    with psycopg.connect(
+        admin_url.render_as_string(hide_password=False), prepare_threshold=None
+    ) as conn:
+        after = conn.execute(
+            "SELECT (SELECT version_num FROM alembic_version), "
+            "(SELECT count(*) FROM pg_tables WHERE schemaname='public')"
+        ).fetchone()
+    assert after == before
 
 
 async def create_workspace(
@@ -131,7 +181,9 @@ async def test_unset_context_fails_closed_and_user_context_is_read_only(
         assert (await connection.execute("SELECT id FROM memberships")).all() == []
     async with user_transaction(engine, user_id) as connection:
         visible = (await connection.execute("SELECT id FROM workspaces")).all()
-        assert [row[0] for row in visible] == [workspace_id]
+        visible_ids = {row[0] for row in visible}
+        assert workspace_id in visible_ids
+        assert other_workspace not in visible_ids
         assert len((await connection.execute("SELECT id FROM memberships")).all()) == 1
         assert (
             await connection.execute(
@@ -144,12 +196,653 @@ async def test_unset_context_fails_closed_and_user_context_is_read_only(
                 {"tenant_id": workspace_id},
             )
         ).rowcount == 0
+    async with user_transaction(engine, other_user) as connection:
+        other_visible = {
+            row[0] for row in (await connection.execute("SELECT id FROM workspaces")).all()
+        }
+        assert other_workspace in other_visible
+        assert workspace_id not in other_visible
     with pytest.raises(DBAPIError):
         async with user_transaction(engine, user_id) as connection:
             await connection.execute(
                 "INSERT INTO workspaces (id, kind, name) VALUES (:id, 'personal', 'blocked')",
                 {"id": uuid.uuid4()},
             )
+
+
+@pytest.mark.asyncio
+async def test_guest_session_creation_session_lookup_and_csrf_logout(
+    test_database_url: str,
+) -> None:
+    settings = Settings(
+        environment="local",
+        database_url=SecretStr(test_database_url),
+        database_pool_size=1,
+    )
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost:8000"
+        ) as client:
+            ready = await client.get("/api/readyz")
+            assert ready.status_code == 200
+            assert ready.json() == {"status": "ok", "checks": {"postgres": "ok"}}
+            created = await client.post(
+                "/api/auth/guest", headers={"Origin": settings.public_base_url}
+            )
+            assert created.status_code == 201
+            body = created.json()
+            assert body["authenticated"] is True
+            assert body["user"]["kind"] == "guest"
+            assert body["workspace"]["kind"] == "guest"
+            assert body["session_expires_at"]
+            cookie_name = "rag_session"
+            cookie = created.cookies.get(cookie_name)
+            assert cookie and len(cookie) == 43
+            set_cookie = created.headers["set-cookie"].lower()
+            assert "httponly" in set_cookie
+            assert "samesite=lax" in set_cookie
+            assert "path=/" in set_cookie
+            assert "secure" not in set_cookie
+            assert "domain=" not in set_cookie
+            session = await client.get("/api/auth/session")
+            assert session.status_code == 200
+            assert session.json()["authenticated"] is True
+            csrf = session.json()["csrf_token"]
+            client.cookies.set("rag_session", cookie[:-1] + ("A" if cookie[-1] != "A" else "B"))
+            assert (await client.get("/api/auth/session")).json()["authenticated"] is False
+            client.cookies.set("rag_session", cookie)
+            denied = await client.post(
+                "/api/auth/logout", headers={"Origin": settings.public_base_url}
+            )
+            assert denied.status_code == 403
+            logged_out = await client.post(
+                "/api/auth/logout",
+                headers={"Origin": settings.public_base_url, "X-CSRF-Token": csrf},
+            )
+            assert logged_out.status_code == 204
+            assert (await client.get("/api/auth/session")).json()["authenticated"] is False
+
+
+@pytest.mark.asyncio
+async def test_oauth_pkce_first_and_repeat_login_with_mock_provider(
+    test_database_url: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    mock_code = "one-time-code-private"
+    provider_token = "provider-token-private"
+    client_secret = "oauth-client-secret-private"
+    requests: list[httpx.Request] = []
+
+    def provider_response(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(200, json={"access_token": provider_token})
+        return httpx.Response(
+            200,
+            json={"sub": "provider-subject-77", "name": "Google Test User", "email": "ignored"},
+        )
+
+    settings = Settings(
+        environment="local",
+        database_url=SecretStr(test_database_url),
+        google_client_id="test-google-client",
+        google_client_secret=SecretStr(client_secret),
+        api_rate_limit_per_minute=300,
+    )
+    app = create_app(settings, provider_transport=httpx.MockTransport(provider_response))
+    async with app.router.lifespan_context(app):
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost:8000"
+        ) as client:
+            login = await client.get("/api/auth/google/login")
+            authorization = parse_qs(urlparse(login.headers["location"]).query)
+            state = authorization["state"][0]
+            assert authorization["scope"] == ["openid profile"]
+            assert authorization["code_challenge_method"] == ["S256"]
+            verifier = None
+            async with system_transaction(app.state.engine) as connection:
+                rows = await connection.execute(
+                    "SELECT code_verifier FROM auth_flows WHERE state_hash=:hash",
+                    {"hash": hashlib.sha256(state.encode()).digest()},
+                )
+                verifier = rows.scalar_one()
+            expected = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+            assert authorization["code_challenge"] == [expected.rstrip(b"=").decode()]
+
+            callback = await client.get(
+                "/api/auth/google/callback",
+                params={"code": mock_code, "state": state},
+                follow_redirects=False,
+            )
+            assert callback.status_code == 303
+            assert callback.headers["location"] == "/"
+            assert callback.headers["cache-control"] == "no-store"
+            session_token = client.cookies.get("rag_session")
+            assert session_token
+            first_session_token = session_token
+            session = await client.get("/api/auth/session")
+            assert session.json()["user"]["display_name"] == "Google Test User"
+
+            async with system_transaction(app.state.engine) as connection:
+                identity_rows = await connection.execute(
+                    "SELECT user_id FROM identities WHERE provider='google' AND subject=:subject",
+                    {"subject": "provider-subject-77"},
+                )
+                user_id = identity_rows.scalar_one()
+                raw_token_rows = await connection.execute(
+                    "SELECT count(*) FROM sessions WHERE token_hash=:token",
+                    {"token": hashlib.sha256(session_token.encode()).digest()},
+                )
+                assert raw_token_rows.scalar_one() == 1
+                saved_data = await connection.execute(
+                    """SELECT
+                         (SELECT count(*) FROM users WHERE display_name IN
+                            (:code,:provider_token,:secret,:session)) +
+                         (SELECT count(*) FROM identities WHERE subject IN
+                            (:code,:provider_token,:secret,:session)) +
+                         (SELECT count(*) FROM sessions WHERE csrf_token IN
+                            (:code,:provider_token,:secret,:session)) +
+                         (SELECT count(*) FROM auth_flows WHERE code_verifier IN
+                            (:code,:provider_token,:secret,:session))""",
+                    {
+                        "code": mock_code,
+                        "provider_token": provider_token,
+                        "secret": client_secret,
+                        "session": session_token,
+                    },
+                )
+                assert saved_data.scalar_one() == 0
+
+            login_again = await client.get("/api/auth/google/login")
+            state_again = parse_qs(urlparse(login_again.headers["location"]).query)["state"][0]
+            second = await client.get(
+                "/api/auth/google/callback",
+                params={"code": "second-code", "state": state_again},
+                follow_redirects=False,
+            )
+            assert second.status_code == 303
+            second_session_token = client.cookies.get("rag_session")
+            assert second_session_token and second_session_token != first_session_token
+            client.cookies.set("rag_session", first_session_token)
+            assert (await client.get("/api/auth/session")).json()["authenticated"] is False
+            client.cookies.set("rag_session", second_session_token)
+            async with system_transaction(app.state.engine) as connection:
+                assert (
+                    await connection.execute(
+                        "SELECT count(*) FROM identities WHERE provider='google' "
+                        "AND subject=:subject",
+                        {"subject": "provider-subject-77"},
+                    )
+                ).scalar_one() == 1
+                assert (
+                    await connection.execute(
+                        "SELECT count(*) FROM users WHERE id=:user_id", {"user_id": user_id}
+                    )
+                ).scalar_one() == 1
+            replay = await client.get(
+                "/api/auth/google/callback",
+                params={"code": "second-code", "state": state_again},
+                follow_redirects=False,
+            )
+            assert replay.headers["location"] == "/?auth_error=authentication_failed"
+            assert len(requests) == 4
+
+            responses = [login, callback, session, login_again, second, replay]
+            private_values = (
+                mock_code,
+                provider_token,
+                client_secret,
+                first_session_token,
+                second_session_token,
+            )
+            for response in responses:
+                response_body = response.content.decode()
+                for header, value in response.headers.items():
+                    if header.lower() == "set-cookie":
+                        continue
+                    assert all(secret not in value for secret in private_values)
+                assert all(secret not in response_body for secret in private_values)
+            captured_logs = capsys.readouterr()
+            logs = captured_logs.out + captured_logs.err
+            for private_value in private_values:
+                assert private_value not in logs
+
+
+@pytest.mark.asyncio
+async def test_oauth_callback_rejects_missing_binding_wrong_state_provider_and_expiry(
+    test_database_url: str,
+) -> None:
+    settings = Settings(
+        environment="local",
+        database_url=SecretStr(test_database_url),
+        google_client_id="test-google-client",
+        google_client_secret=SecretStr("test-google-secret"),
+    )
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        engine = app.state.engine
+        assert engine is not None
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost:8000"
+        ) as client:
+            login = await client.get("/api/auth/google/login")
+            missing_binding_state = parse_qs(urlparse(login.headers["location"]).query)["state"][0]
+            client.cookies.clear()
+            missing_binding = await client.get(
+                "/api/auth/google/callback",
+                params={"code": "code", "state": missing_binding_state},
+                follow_redirects=False,
+            )
+            assert missing_binding.headers["location"] == "/?auth_error=authentication_failed"
+
+            login = await client.get("/api/auth/google/login")
+            wrong_binding_state = parse_qs(urlparse(login.headers["location"]).query)["state"][0]
+            client.cookies.clear()
+            client.cookies.set("rag_oauth_flow", "wrong-binding-cookie")
+            wrong_binding = await client.get(
+                "/api/auth/google/callback",
+                params={"code": "code", "state": wrong_binding_state},
+                follow_redirects=False,
+            )
+            assert wrong_binding.headers["location"] == "/?auth_error=authentication_failed"
+
+            login = await client.get("/api/auth/google/login")
+            state = parse_qs(urlparse(login.headers["location"]).query)["state"][0]
+            wrong_state = await client.get(
+                "/api/auth/google/callback",
+                params={"code": "code", "state": "wrong-state"},
+                follow_redirects=False,
+            )
+            assert wrong_state.headers["location"] == "/?auth_error=authentication_failed"
+            mismatch = await client.get(
+                "/api/auth/github/callback",
+                params={"code": "code", "state": state},
+                follow_redirects=False,
+            )
+            assert mismatch.headers["location"] == "/?auth_error=authentication_failed"
+
+            client.cookies.clear()
+            login = await client.get("/api/auth/google/login")
+            expired_state = parse_qs(urlparse(login.headers["location"]).query)["state"][0]
+            browser_cookie = client.cookies.get("rag_oauth_flow")
+            assert browser_cookie
+            async with system_transaction(engine) as connection:
+                await connection.execute(
+                    "DELETE FROM auth_flows WHERE state_hash=:state",
+                    {"state": hashlib.sha256(expired_state.encode()).digest()},
+                )
+                await connection.execute(
+                    "INSERT INTO auth_flows(browser_binding_hash,state_hash,code_verifier,"
+                    "provider,created_at,expires_at) VALUES (:browser,:state,'verifier','google',"
+                    "now()-interval '30 minutes',now()-interval '1 minute')",
+                    {
+                        "browser": hashlib.sha256(browser_cookie.encode()).digest(),
+                        "state": hashlib.sha256(expired_state.encode()).digest(),
+                    },
+                )
+            expired = await client.get(
+                "/api/auth/google/callback",
+                params={"code": "code", "state": expired_state},
+                follow_redirects=False,
+            )
+            assert expired.headers["location"] == "/?auth_error=authentication_failed"
+
+            login = await client.get("/api/auth/google/login")
+            denied_state = parse_qs(urlparse(login.headers["location"]).query)["state"][0]
+            denied = await client.get(
+                "/api/auth/google/callback",
+                params={"error": "private-provider-message", "state": denied_state},
+                follow_redirects=False,
+            )
+            assert denied.headers["location"] == "/?auth_error=authentication_failed"
+            assert "private-provider-message" not in denied.headers["location"]
+            missing_code = await client.get(
+                "/api/auth/google/callback",
+                params={"state": denied_state},
+                follow_redirects=False,
+            )
+            assert missing_code.headers["location"] == "/?auth_error=authentication_failed"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_oauth_logins_create_one_identity_and_user(
+    test_database_url: str,
+) -> None:
+    def provider_response(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "oauth2.googleapis.com":
+            return httpx.Response(200, json={"access_token": "short-lived-provider-token"})
+        return httpx.Response(200, json={"sub": "concurrent-subject", "name": "Concurrent User"})
+
+    settings = Settings(
+        environment="local",
+        database_url=SecretStr(test_database_url),
+        google_client_id="test-google-client",
+        google_client_secret=SecretStr("test-google-secret"),
+    )
+    app = create_app(settings, provider_transport=httpx.MockTransport(provider_response))
+    async with app.router.lifespan_context(app):
+        async with (
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://localhost:8000"
+            ) as first,
+            AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://localhost:8000"
+            ) as second,
+        ):
+            logins = await asyncio.gather(
+                first.get("/api/auth/google/login"), second.get("/api/auth/google/login")
+            )
+            states = [
+                parse_qs(urlparse(item.headers["location"]).query)["state"][0] for item in logins
+            ]
+            callbacks = await asyncio.gather(
+                first.get(
+                    "/api/auth/google/callback",
+                    params={"code": "concurrent-one", "state": states[0]},
+                    follow_redirects=False,
+                ),
+                second.get(
+                    "/api/auth/google/callback",
+                    params={"code": "concurrent-two", "state": states[1]},
+                    follow_redirects=False,
+                ),
+            )
+            assert [response.status_code for response in callbacks] == [303, 303]
+        engine = app.state.engine
+        assert engine is not None
+        async with system_transaction(engine) as connection:
+            result = await connection.execute(
+                "SELECT count(DISTINCT user_id), count(*) FROM identities "
+                "WHERE provider='google' AND subject='concurrent-subject'"
+            )
+            assert result.one() == (1, 1)
+
+
+@pytest.mark.asyncio
+async def test_registered_session_enforces_idle_and_absolute_expiry_and_throttles_touch(
+    test_database_url: str,
+) -> None:
+    settings = Settings(
+        environment="local",
+        database_url=SecretStr(test_database_url),
+        registered_session_idle_seconds=3600,
+        session_touch_interval_seconds=300,
+    )
+    app = create_app(settings)
+    user_id, tenant_id = uuid.uuid4(), uuid.uuid4()
+    token = "S" * 43
+    async with app.router.lifespan_context(app):
+        engine = app.state.engine
+        assert engine is not None
+        await create_workspace(engine, tenant_id, user_id, name="session-test")
+        async with system_transaction(engine) as connection:
+            await connection.execute(
+                "INSERT INTO sessions(user_id,token_hash,csrf_token,created_at,last_seen_at,"
+                "expires_at) VALUES (:u,:h,'csrf',now()-interval '1 hour',"
+                "now()-interval '20 minutes',now()+interval '1 day')",
+                {"u": user_id, "h": hashlib.sha256(token.encode()).digest()},
+            )
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost:8000"
+        ) as client:
+            client.cookies.set("rag_session", token)
+            assert (await client.get("/api/auth/session")).json()["authenticated"] is True
+            async with system_transaction(engine) as connection:
+                touch = (
+                    await connection.execute(
+                        "SELECT last_seen_at FROM sessions WHERE token_hash=:hash",
+                        {"hash": hashlib.sha256(token.encode()).digest()},
+                    )
+                ).scalar_one()
+            assert touch > datetime.now(UTC) - timedelta(minutes=1)
+            assert (await client.get("/api/auth/session")).json()["authenticated"] is True
+            async with system_transaction(engine) as connection:
+                unchanged = (
+                    await connection.execute(
+                        "SELECT last_seen_at FROM sessions WHERE token_hash=:hash",
+                        {"hash": hashlib.sha256(token.encode()).digest()},
+                    )
+                ).scalar_one()
+            assert unchanged == touch
+            async with system_transaction(engine) as connection:
+                await connection.execute(
+                    "UPDATE sessions SET last_seen_at=now()-interval '2 hours' "
+                    "WHERE token_hash=:hash",
+                    {"hash": hashlib.sha256(token.encode()).digest()},
+                )
+            assert (await client.get("/api/auth/session")).json()["authenticated"] is False
+            absolute_token = "A" * 43
+            async with system_transaction(engine) as connection:
+                await connection.execute(
+                    "INSERT INTO sessions(user_id,token_hash,csrf_token,created_at,last_seen_at,"
+                    "expires_at) VALUES (:u,:h,'csrf',now()-interval '2 days',"
+                    "now()-interval '1 minute',now()-interval '1 minute')",
+                    {"u": user_id, "h": hashlib.sha256(absolute_token.encode()).digest()},
+                )
+            client.cookies.set("rag_session", absolute_token)
+            assert (await client.get("/api/auth/session")).json()["authenticated"] is False
+
+
+@pytest.mark.asyncio
+async def test_quota_upsert_is_atomic_and_enforces_exact_limit(engine: AsyncEngine) -> None:
+    results = await asyncio.gather(
+        *(consume_quota(engine, "global", "unit-test", 5) for _ in range(12))
+    )
+    assert sum(results) == 5
+    first_day = date(2026, 12, 23)
+    next_day = first_day + timedelta(days=1)
+    assert await consume_quota(engine, "user:rollover", "questions", 1, today=first_day)
+    assert not await consume_quota(engine, "user:rollover", "questions", 1, today=first_day)
+    assert await consume_quota(engine, "user:rollover", "questions", 1, today=next_day)
+    assert not await consume_quota(engine, "user:rollover", "questions", 1, today=next_day)
+
+
+@pytest.mark.asyncio
+async def test_guest_global_cap_rolls_back_user_workspace_membership_and_session(
+    test_database_url: str,
+) -> None:
+    settings = Settings(
+        environment="local",
+        database_url=SecretStr(test_database_url),
+        guest_sessions_global_per_day=1,
+    )
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        engine = app.state.engine
+        assert engine is not None
+        today = datetime.now(UTC).date()
+        async with system_transaction(engine) as connection:
+            await connection.execute(
+                "INSERT INTO quota_usage(subject,quota_name,window_start,count) "
+                "VALUES ('global','guest_sessions',:day,1) "
+                "ON CONFLICT(subject,quota_name,window_start) DO UPDATE SET count=1",
+                {"day": today},
+            )
+            before = (
+                await connection.execute(
+                    "SELECT (SELECT count(*) FROM users WHERE kind='guest'), "
+                    "(SELECT count(*) FROM workspaces WHERE kind='guest'), "
+                    "(SELECT count(*) FROM sessions)"
+                )
+            ).one()
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://localhost:8000"
+        ) as client:
+            response = await client.post(
+                "/api/auth/guest", headers={"Origin": settings.public_base_url}
+            )
+        assert response.status_code == 429
+        assert response.json()["error"]["code"] == "quota_exceeded"
+        async with system_transaction(engine) as connection:
+            after = (
+                await connection.execute(
+                    "SELECT (SELECT count(*) FROM users WHERE kind='guest'), "
+                    "(SELECT count(*) FROM workspaces WHERE kind='guest'), "
+                    "(SELECT count(*) FROM sessions)"
+                )
+            ).one()
+        assert after == before
+
+
+@pytest.mark.asyncio
+async def test_guest_creation_per_ip_limit_isolated_by_client_ip(test_database_url: str) -> None:
+    settings = Settings(
+        environment="local",
+        database_url=SecretStr(test_database_url),
+        guest_sessions_per_hour_per_ip=1,
+        guest_sessions_per_day_per_ip=10,
+        guest_sessions_global_per_day=10,
+    )
+    app = create_app(settings)
+    async with app.router.lifespan_context(app):
+        async with (
+            AsyncClient(
+                transport=ASGITransport(app=app, client=("198.51.100.41", 4100)),
+                base_url="http://localhost:8000",
+            ) as first_ip,
+            AsyncClient(
+                transport=ASGITransport(app=app, client=("198.51.100.42", 4100)),
+                base_url="http://localhost:8000",
+            ) as second_ip,
+        ):
+            first = await first_ip.post(
+                "/api/auth/guest", headers={"Origin": settings.public_base_url}
+            )
+            limited = await first_ip.post(
+                "/api/auth/guest", headers={"Origin": settings.public_base_url}
+            )
+            unaffected = await second_ip.post(
+                "/api/auth/guest", headers={"Origin": settings.public_base_url}
+            )
+        assert first.status_code == 201
+        assert limited.status_code == 429
+        assert limited.json()["error"]["code"] == "rate_limited"
+        assert "Retry-After" in limited.headers
+        assert unaffected.status_code == 201
+
+
+@pytest.mark.asyncio
+async def test_purge_expired_guest_removes_workspace_memberships_and_sessions(
+    engine: AsyncEngine,
+) -> None:
+    from datetime import UTC, datetime, timedelta
+
+    now = datetime.now(UTC)
+    user_id, tenant_id = uuid.uuid4(), uuid.uuid4()
+    survivor_id, survivor_tenant, other_tenant = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    old_created = now - timedelta(days=3)
+    expired = now - timedelta(days=1)
+    async with system_transaction(engine) as connection:
+        await connection.execute(
+            "INSERT INTO users(id,kind,created_at,expires_at) VALUES (:u,'guest',:c,:e)",
+            {"u": user_id, "c": old_created, "e": expired},
+        )
+        await connection.execute(
+            "INSERT INTO users(id,kind,created_at,expires_at) VALUES (:u,'registered',:c,:e)",
+            {"u": survivor_id, "c": old_created, "e": now + timedelta(days=1)},
+        )
+        await connection.execute(
+            "INSERT INTO sessions(user_id,token_hash,csrf_token,created_at,expires_at) "
+            "VALUES (:u,:h,'survivor-csrf',:c,:e)",
+            {
+                "u": survivor_id,
+                "h": hashlib.sha256(b"survivor-token").digest(),
+                "c": now,
+                "e": now + timedelta(days=1),
+            },
+        )
+    async with tenant_transaction(engine, survivor_tenant, survivor_id) as connection:
+        await connection.execute(
+            "INSERT INTO workspaces (id, kind, name) VALUES (:id, 'personal', 'survivor')",
+            {"id": survivor_tenant},
+        )
+        await connection.execute(
+            "INSERT INTO memberships (tenant_id, user_id, role) "
+            "VALUES (:tenant_id, :user_id, 'owner')",
+            {"tenant_id": survivor_tenant, "user_id": survivor_id},
+        )
+    await create_workspace(engine, other_tenant, uuid.uuid4(), name="other tenant")
+    async with tenant_transaction(engine, tenant_id, user_id) as connection:
+        await connection.execute(
+            "INSERT INTO workspaces(id,kind,name,created_at,expires_at) "
+            "VALUES (:t,'guest','expired',:c,:e)",
+            {"t": tenant_id, "c": old_created, "e": expired},
+        )
+        await connection.execute(
+            "INSERT INTO memberships(tenant_id,user_id,role) VALUES (:t,:u,'owner')",
+            {"t": tenant_id, "u": user_id},
+        )
+        await connection.execute(
+            "INSERT INTO sessions(user_id,token_hash,csrf_token,created_at,expires_at) "
+            "VALUES (:u,:h,'csrf',:c,:e)",
+            {
+                "u": user_id,
+                "h": hashlib.sha256(b"purge-token").digest(),
+                "c": old_created,
+                "e": expired,
+            },
+        )
+
+    assert await purge_expired(engine, now=now) == 1
+    async with system_transaction(engine) as connection:
+        assert (
+            await connection.execute("SELECT id FROM users WHERE id=:u", {"u": user_id})
+        ).first() is None
+        assert (
+            await connection.execute("SELECT id FROM sessions WHERE user_id=:u", {"u": user_id})
+        ).first() is None
+        assert (
+            await connection.execute("SELECT id FROM users WHERE id=:u", {"u": survivor_id})
+        ).scalar_one() == survivor_id
+        assert (
+            await connection.execute(
+                "SELECT count(*) FROM sessions WHERE user_id=:u AND expires_at>:now",
+                {"u": survivor_id, "now": now},
+            )
+        ).scalar_one() == 1
+    async with tenant_transaction(engine, survivor_tenant, survivor_id) as connection:
+        assert (
+            await connection.execute(
+                "SELECT id FROM workspaces WHERE id=:t", {"t": survivor_tenant}
+            )
+        ).scalar_one() == survivor_tenant
+    async with tenant_transaction(engine, other_tenant) as connection:
+        assert (
+            await connection.execute("SELECT id FROM workspaces WHERE id=:t", {"t": other_tenant})
+        ).scalar_one() == other_tenant
+    async with user_transaction(engine, user_id) as connection:
+        assert (
+            await connection.execute(
+                "SELECT id FROM memberships WHERE tenant_id=:t", {"t": tenant_id}
+            )
+        ).all() == []
+
+
+@pytest.mark.asyncio
+async def test_demo_workspace_resolves_for_read_and_rejects_writes(engine: AsyncEngine) -> None:
+    user_id, own_tenant, demo_tenant = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, own_tenant, user_id, name="own")
+    async with tenant_transaction(engine, demo_tenant) as connection:
+        await connection.execute(
+            "INSERT INTO workspaces(id,kind,name) VALUES (:id,'demo','Demo workspace')",
+            {"id": demo_tenant},
+        )
+    principal = Principal(
+        user_id=user_id,
+        session_id=uuid.uuid4(),
+        user_kind="registered",
+        csrf_token="csrf",
+        workspace_id=own_tenant,
+        workspace_kind="personal",
+        workspace_name="own",
+    )
+    context = await resolve_tenant(principal, "demo", engine=engine)
+    assert context.tenant_id == demo_tenant
+    assert context.read_only is True
+    with pytest.raises(ApiError) as exc_info:
+        await resolve_tenant(principal, "demo", write=True, engine=engine)
+    assert getattr(exc_info.value, "code", None) == "forbidden"
 
 
 @pytest.mark.asyncio
@@ -196,6 +889,11 @@ async def test_tenant_isolation_and_with_check(engine: AsyncEngine) -> None:
 async def test_context_does_not_carry_across_reused_connection(engine: AsyncEngine) -> None:
     workspace_id, user_id = uuid.uuid4(), uuid.uuid4()
     await create_workspace(engine, workspace_id, user_id, name="hygiene")
+    async with user_transaction(engine, user_id) as connection:
+        visible = {row[0] for row in (await connection.execute("SELECT id FROM workspaces")).all()}
+        assert workspace_id in visible
+    async with system_transaction(engine) as connection:
+        assert (await connection.execute("SELECT id FROM workspaces")).all() == []
     async with tenant_transaction(engine, workspace_id) as connection:
         assert (await connection.execute("SELECT id FROM workspaces")).all()
     async with system_transaction(engine) as connection:
@@ -251,6 +949,40 @@ async def test_role_privileges_and_tenant_table_guard(engine: AsyncEngine) -> No
             )
         )
         assert tenant_table_violations([tuple(row) for row in result.all()]) == []
+        unscoped_tables = await connection.execute(
+            text(
+                """SELECT c.relname
+                   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = 'public' AND c.relkind = 'r'
+                     AND c.relname <> 'alembic_version'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM information_schema.columns col
+                         WHERE col.table_schema = n.nspname
+                           AND col.table_name = c.relname
+                           AND col.column_name = 'tenant_id'
+                     )"""
+            )
+        )
+        identity_names = [row[0] for row in unscoped_tables.all()]
+        assert set(identity_names) - TENANT_ROOT_TABLES == IDENTITY_EXCEPTION_TABLES
+        assert unclassified_unscoped_tables(identity_names) == []
+        root_result = await connection.execute(
+            text(
+                """SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity,
+                          (SELECT count(*) FROM pg_policies p
+                           WHERE p.schemaname = n.nspname AND p.tablename = c.relname),
+                          EXISTS (
+                              SELECT 1 FROM aclexplode(
+                                  coalesce(c.relacl, acldefault('r', c.relowner))
+                              ) a
+                              WHERE a.grantee = 0
+                          )
+                   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = 'public' AND c.relname = ANY(:names)"""
+            ),
+            {"names": list(TENANT_ROOT_TABLES)},
+        )
+        assert tenant_table_violations([tuple(row) for row in root_result.all()]) == []
         owned_objects = await connection.scalar(
             text(
                 "SELECT count(*) FROM pg_class WHERE relowner = "
@@ -269,4 +1001,14 @@ async def test_role_privileges_and_tenant_table_guard(engine: AsyncEngine) -> No
 def test_tenant_table_guard_meta_test_detects_unprotected_table() -> None:
     assert tenant_table_violations([("unprotected_fixture", False, False, 0, True)]) == [
         "unprotected_fixture"
+    ]
+
+
+def test_tenant_root_guard_meta_test_detects_missing_force_rls() -> None:
+    assert tenant_table_violations([("workspaces", True, False, 1, False)]) == ["workspaces"]
+
+
+def test_identity_table_guard_meta_test_detects_unlisted_table() -> None:
+    assert unclassified_unscoped_tables(["users", "future_unscoped_table"]) == [
+        "future_unscoped_table"
     ]

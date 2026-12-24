@@ -1,6 +1,6 @@
 # Database foundation
 
-Phase 2 establishes identity lookup and workspace isolation. PostgreSQL is the source of truth. SQLAlchemy Core is used for API connections; migrations are hand-written Alembic SQL and use a direct owner connection.
+PostgreSQL is the source of truth. SQLAlchemy Core is used for API connections; migrations are hand-written Alembic SQL and use a direct owner connection.
 
 ## Tables
 
@@ -10,6 +10,9 @@ Phase 2 establishes identity lookup and workspace isolation. PostgreSQL is the s
 | `identities` | `id uuid`, `user_id uuid`, `provider`, `subject`, `created_at` | `pk_identities`, `fk_identities_user_id_users` (cascade), `ck_identities_provider`, `uq_identities_provider_subject`, `ix_identities_user_id`; no app DELETE |
 | `workspaces` | `id uuid`, `kind`, `name`, `created_at`, `expires_at` | `pk_workspaces`, `ck_workspaces_kind`, `ck_workspaces_expiry`; forced RLS |
 | `memberships` | `id uuid`, `tenant_id uuid`, `user_id uuid`, `role`, `created_at` | `pk_memberships`, named cascading foreign keys, `ck_memberships_role`, `uq_memberships_tenant_user`, `ix_memberships_user_id`; forced RLS |
+| `sessions` | `id uuid`, `user_id uuid`, `token_hash bytea`, `csrf_token`, `created_at`, `last_seen_at`, `expires_at` | unique token hash, cascading user FK, user and expiry indexes; identity exception |
+| `auth_flows` | `id uuid`, binding and state hashes, PKCE verifier, provider, timestamps | unique hashes, provider check, expiry index; identity exception |
+| `quota_usage` | `subject`, `quota_name`, `window_start`, `count` | composite primary key, nonnegative count; identity exception |
 
 UUID primary keys default to `gen_random_uuid()`; timestamps use `timestamptz`. No email is stored. Workspaces are tenants; the `tenant_id` column references `workspaces(id)`.
 
@@ -20,11 +23,17 @@ UUID primary keys default to `gen_random_uuid()`; timestamps use `timestamptz`. 
 - `rag_worker` is provisioned with the same restricted attributes and no table privileges. A cross-tenant maintenance path remains for Phase 5.
 - `system_transaction()` is for identity lookups. `user_transaction(user_id)` can read only the caller's memberships and corresponding workspaces. `tenant_transaction(tenant_id, user_id)` sets a required UUID tenant context.
 - Tenant and user settings use transaction-local `set_config(..., true)`. No session-level `SET` is used. The role guard rejects superusers and `BYPASSRLS` outside tests.
-- RLS is enabled and forced for `workspaces` and `memberships`; users and identities remain the pre-tenant identity exception.
+- RLS is enabled and forced for `workspaces` and `memberships`. `workspaces` is separately classified as the tenant root; its select policy exposes the shared `demo` workspace for read access while its write policies remain tenant-scoped. `users`, `identities`, `sessions`, `auth_flows` and `quota_usage` form the explicit identity exception and have least-privilege grants to `rag_app`.
 
 ## Required rule for later migrations
 
-Any table with a `tenant_id` column must receive `ENABLE ROW LEVEL SECURITY`, `FORCE ROW LEVEL SECURITY`, explicit per-command policies and least-privilege grants in the same migration that creates it. The policy must fail closed when transaction context is absent. This includes a guard test in the database suite.
+Classify every application table in one of three categories:
+
+1. **Tenant-owned:** has `tenant_id`; the creation migration must enable and force RLS, define explicit per-command policies, and grant least privilege. Policies must fail closed without transaction context.
+2. **Tenant root:** `workspaces`; has no `tenant_id`, but must have enabled and forced RLS, explicit policies, and least-privilege grants. It is not in the identity allowlist.
+3. **Identity exception:** has no `tenant_id` and is listed in `IDENTITY_EXCEPTION_TABLES` (`users`, `identities`, `sessions`, `auth_flows`, `quota_usage`).
+
+Database tests reject unclassified tables, verify forced RLS for tenant-owned and tenant-root tables, and include meta-tests for unprotected and unclassified tables. Later tenant tables must cascade from `workspaces`; later phases clean related files and index entries.
 
 ## Local provisioning and migration
 

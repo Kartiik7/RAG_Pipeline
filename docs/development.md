@@ -9,6 +9,8 @@
 
 The dependency lock excludes package releases uploaded after 8 December 2026 so that newly released dependencies are not selected before they have aged for 14 days. Qdrant 1.20.4 is pinned because it is an explicit Phase 1 choice.
 
+Phase 3 promotes the already-pinned `httpx==0.29.0` from development to runtime dependencies. PyPI lists its release date as 26 November 2026, BSD-3-Clause license, and a `py3-none-any` wheel, so it is architecture independent and supports Arm64. It is 28 days old on 24 December 2026, meeting the 14-day dependency rule.
+
 ## Environment
 
 Copy the example file from the repository root and replace placeholder values locally:
@@ -32,12 +34,24 @@ Copy-Item .env.example .env
 | `NEON_POOLED_URL` | Neon tests | Pooled URL template for the Neon `dev` branch |
 | `DATABASE_POOL_SIZE`, `DATABASE_MAX_OVERFLOW` | API | SQLAlchemy pool sizing |
 | `DATABASE_POOL_TIMEOUT_SECONDS`, `DATABASE_CONNECT_TIMEOUT_SECONDS` | API | Pool checkout and connection timeouts |
+| `PUBLIC_BASE_URL` | API | Browser origin used by OAuth callbacks and origin checks |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | API | Optional Google OAuth application settings |
+| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | API | Optional GitHub OAuth application settings |
+| `REGISTERED_SESSION_ABSOLUTE_SECONDS`, `REGISTERED_SESSION_IDLE_SECONDS`, `GUEST_SESSION_ABSOLUTE_SECONDS`, `SESSION_TOUCH_INTERVAL_SECONDS` | API | Session expiry and activity policy |
+| `GUEST_UPLOAD_LIMIT`, `GUEST_UPLOAD_BYTES_LIMIT`, `GUEST_UPLOAD_PAGES_LIMIT`, `GUEST_QUESTIONS_PER_DAY` | API | Guest limits for later upload and question phases |
+| `GUEST_SESSIONS_PER_HOUR_PER_IP`, `GUEST_SESSIONS_PER_DAY_PER_IP`, `GUEST_SESSIONS_GLOBAL_PER_DAY` | API | Guest creation limits |
+| `AUTH_RATE_LIMIT_PER_MINUTE`, `API_RATE_LIMIT_PER_MINUTE`, `SESSION_RATE_LIMIT_PER_MINUTE` | API | Authentication, coarse API, and reusable session limits |
+| `TRUSTED_PROXY_CIDRS` | API | CIDRs trusted to supply `X-Forwarded-For`; empty trusts none |
 
 The API reads its settings from process environment variables. Docker Compose reads the root `.env` file automatically. Do not commit `.env` or use real credentials in `.env.example`.
 
 ## Database setup (Phase 2)
 
 Keep `DATABASE_ADMIN_URL` out of the API process. The owner connection is for role provisioning and Alembic only; runtime connections use `DATABASE_URL` as `rag_app`. See [Database foundation](database.md) for role setup, migrations, RLS and Neon steps. The readiness route wakes PostgreSQL, so uptime monitors must use `/api/livez` only.
+
+## Authentication (Phase 3)
+
+See [Authentication and sessions](authentication.md) for OAuth setup, callback URLs, cookie and CSRF behaviour, guest limits and the manual browser checklist. Never put provider credentials in chat or commit them.
 
 ## Backend setup and checks
 
