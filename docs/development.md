@@ -9,7 +9,7 @@
 
 The dependency lock excludes package releases uploaded after 8 December 2026 so that newly released dependencies are not selected before they have aged for 14 days. Qdrant 1.20.4 is pinned because it is an explicit Phase 1 choice.
 
-Phase 3 promotes the already-pinned `httpx==0.29.0` from development to runtime dependencies. PyPI lists its release date as 26 November 2026, BSD-3-Clause license, and a `py3-none-any` wheel, so it is architecture independent and supports Arm64. It is 27 days old on the project date, meeting the 14-day dependency rule.
+Phase 3 promotes the already-pinned `httpx==0.29.0` from development to runtime dependencies. PyPI lists its release date as 26 November 2026, BSD-3-Clause license, and a `py3-none-any` wheel, so it is architecture independent and supports Arm64. It is 28 days old on 24 December 2026, meeting the 14-day dependency rule.
 
 ## Environment
 
