@@ -7,9 +7,10 @@
 - Ask before adding an unlisted dependency or service, requesting credentials, or changing scope.
 - Pin dependencies and prefer releases at least 14 days old; record exceptions.
 - Tenant-owned data must receive row-level security in the migration that creates it.
-- Any table with a `tenant_id` column must have `ENABLE` and `FORCE ROW LEVEL SECURITY`, explicit policies, and least-privilege grants in the same migration that creates it.
-- Every app table without `tenant_id` must have an explicit guard classification as an identity exception or tenant root. `workspaces` is a tenant root and has forced RLS; do not classify it as an identity exception.
-- Every application table without a `tenant_id` column must be in the explicit identity-exception allowlist guarded by the database tests.
+- Tenant-owned tables have a `tenant_id` column and must receive `ENABLE` and `FORCE ROW LEVEL SECURITY`, explicit policies, and least-privilege grants in their creation migration.
+- `workspaces` is the separate tenant-root category: it has no `tenant_id`, has forced RLS, and is not an identity exception.
+- Identity-exception tables have no `tenant_id` and must be listed in the explicit `IDENTITY_EXCEPTION_TABLES` allowlist guarded by database tests.
+- Every application table must be classified as tenant-owned, tenant root, or identity exception. Database guards must reject unclassified tables and verify forced RLS on tenant-root tables.
 - Keep all API routes under `/api`.
 - Use pure ASGI middleware for request context and streaming compatibility.
 - Never log query strings, headers, cookies, or request/response bodies.

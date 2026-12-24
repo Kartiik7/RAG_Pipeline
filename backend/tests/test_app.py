@@ -182,6 +182,47 @@ async def test_guest_creation_rejects_cross_site_fetch_before_database_access() 
     assert response.json()["error"]["code"] == "origin_rejected"
 
 
+@pytest.mark.asyncio
+async def test_unsafe_request_without_origin_or_referer_is_rejected_outside_local() -> None:
+    settings = Settings(
+        environment="test",
+        public_base_url="https://app.example",
+    )
+    async with AsyncClient(
+        transport=ASGITransport(app=create_app(settings)), base_url="https://app.example"
+    ) as client:
+        response = await client.post("/api/auth/guest")
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "origin_rejected"
+
+
+@pytest.mark.asyncio
+async def test_oauth_callback_database_failure_redirects_service_unavailable() -> None:
+    settings = Settings(
+        environment="local",
+        database_url=SecretStr(
+            "postgresql+psycopg://unavailable:unavailable@127.0.0.1:1/unavailable?connect_timeout=1"
+        ),
+        google_client_id="test-client",
+        google_client_secret=SecretStr("test-secret"),
+    )
+    app = create_app(settings)
+    async with AsyncClient(
+        transport=ASGITransport(app=app, raise_app_exceptions=False),
+        base_url="http://localhost:8000",
+    ) as client:
+        client.cookies.set("rag_oauth_flow", "B" * 43)
+        response = await client.get(
+            "/api/auth/google/callback",
+            params={"code": "test-code", "state": "valid-state-value"},
+            follow_redirects=False,
+        )
+
+    assert response.status_code == 303
+    assert response.headers["location"] == "/?auth_error=service_unavailable"
+
+
 @pytest.mark.parametrize(
     ("method", "path", "status_code", "error_code"),
     [

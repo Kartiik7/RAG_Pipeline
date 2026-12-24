@@ -5,7 +5,7 @@ from typing import Any
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -137,8 +137,17 @@ def create_app(
     async def database_unavailable_handler(
         request: Request,
         exc: Exception,
-    ) -> JSONResponse:
-        del request, exc
+    ) -> Response:
+        del exc
+        if request.url.path in {
+            "/api/auth/google/callback",
+            "/api/auth/github/callback",
+        }:
+            return RedirectResponse(
+                "/?auth_error=service_unavailable",
+                status_code=303,
+                headers={"Cache-Control": "no-store"},
+            )
         return _error("service_unavailable", "The service is temporarily unavailable.", 503)
 
     return app

@@ -16,6 +16,12 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from rag_platform.api.dependencies import purge_expired
 from rag_platform.core.config import Settings
 from rag_platform.db.engine import create_database_engine
+from rag_platform.db.guards import (
+    IDENTITY_EXCEPTION_TABLES,
+    TENANT_ROOT_TABLES,
+    tenant_table_violations,
+    unclassified_unscoped_tables,
+)
 from rag_platform.db.transactions import (
     system_transaction,
     tenant_transaction,
@@ -68,7 +74,8 @@ async def test_neon_pooled_role_version_and_tenant_isolation(app_engine: AsyncEn
             )
         ).one()
         print(
-            f"Neon server_version={version}; role={role[0]} superuser={role[1]} bypassrls={role[2]}"
+            f"Neon server_version={version}; local_postgres_image_major=17; "
+            f"role={role[0]} superuser={role[1]} bypassrls={role[2]}"
         )
         assert role == ("rag_app", False, False)
 
@@ -83,6 +90,51 @@ async def test_neon_pooled_role_version_and_tenant_isolation(app_engine: AsyncEn
     async with tenant_transaction(app_engine, tenant_id) as connection:
         assert (await connection.execute("SELECT id FROM workspaces")).all() == [(tenant_id,)]
         await connection.execute("DELETE FROM workspaces WHERE id = :id", {"id": tenant_id})
+
+
+@pytest.mark.asyncio
+async def test_neon_pool_context_hygiene_and_catalog_guard(app_engine: AsyncEngine) -> None:
+    tenant_id = uuid.uuid4()
+    async with tenant_transaction(app_engine, tenant_id) as connection:
+        await connection.execute(
+            "INSERT INTO workspaces (id, kind, name) VALUES (:id, 'personal', 'pool-check')",
+            {"id": tenant_id},
+        )
+    # pool_size=1 makes this no-context transaction reuse the prior connection.
+    async with system_transaction(app_engine) as connection:
+        assert (await connection.execute("SELECT id FROM workspaces")).all() == []
+    async with tenant_transaction(app_engine, tenant_id) as connection:
+        await connection.execute("DELETE FROM workspaces WHERE id=:id", {"id": tenant_id})
+
+    async with app_engine.connect() as connection:
+        catalog_rows = await connection.execute(
+            text(
+                """SELECT c.relname, c.relrowsecurity, c.relforcerowsecurity,
+                          (SELECT count(*) FROM pg_policies p
+                           WHERE p.schemaname=n.nspname AND p.tablename=c.relname),
+                          EXISTS (SELECT 1 FROM aclexplode(
+                              coalesce(c.relacl, acldefault('r', c.relowner))) a
+                              WHERE a.grantee=0)
+                   FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                   WHERE n.nspname='public' AND c.relname=ANY(:names)"""
+            ),
+            {"names": list(TENANT_ROOT_TABLES | {"memberships"})},
+        )
+        rows = [tuple(row) for row in catalog_rows.all()]
+        assert {row[0] for row in rows} == TENANT_ROOT_TABLES | {"memberships"}
+        assert tenant_table_violations(rows) == []
+        unscoped = await connection.execute(
+            text(
+                """SELECT c.relname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                   WHERE n.nspname='public' AND c.relkind='r' AND c.relname<>'alembic_version'
+                     AND NOT EXISTS (SELECT 1 FROM information_schema.columns col
+                       WHERE col.table_schema=n.nspname AND col.table_name=c.relname
+                         AND col.column_name='tenant_id')"""
+            )
+        )
+        unscoped_names = [row[0] for row in unscoped.all()]
+        assert set(unscoped_names) - TENANT_ROOT_TABLES == IDENTITY_EXCEPTION_TABLES
+        assert unclassified_unscoped_tables(unscoped_names) == []
 
 
 @pytest.mark.asyncio

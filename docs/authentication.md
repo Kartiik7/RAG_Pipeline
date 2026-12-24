@@ -20,6 +20,14 @@ To create the empty shared demo workspace locally as `rag_app`, configure the ru
 
 Signing in while a guest session is present issues a new registered session and leaves the guest workspace to expire; guest data is not linked or transferred.
 
+## Accepted implementation deviations
+
+- OAuth success and failure redirects use HTTP 303. This makes the browser follow the callback with a GET after the provider returns by GET; callback database outages use the same status and the explicit `service_unavailable` error marker.
+- `compose.yaml` passes `DATABASE_URL` through the Compose environment interpolation, so Compose requires it at startup. This keeps the container on the configured application role and avoids embedding a development database URL in the compose file; set it in the untracked `.env` or process environment before `docker compose up`.
+- `workspaces` is classified as a tenant root, a distinct category from both tenant-owned rows and identity exceptions. It has no `tenant_id`; forced RLS uses transaction context to expose only the current workspace or the read-only demo workspace.
+- Session resolution checks that the session owner still has a workspace membership before authenticating the request. This adds a membership lookup so a valid token alone cannot restore access after membership removal.
+- Guest and OAuth cleanup is exposed as a purge function but is not scheduled in Phase 3. A worker will schedule it in a later phase.
+
 ## Local OAuth setup
 
 Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID`, and `GITHUB_CLIENT_SECRET` in the untracked root `.env`. A provider with either value missing is disabled. Configure these exact callback URLs in the provider application:
