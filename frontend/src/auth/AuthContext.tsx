@@ -27,6 +27,7 @@ interface AuthContextValue extends AuthState {
     startGuest: () => Promise<void>;
     logout: () => Promise<void>;
     csrfToken: string | null;
+    guestStarting: boolean;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -38,6 +39,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         notice: null,
         error: null,
     });
+    const [guestStarting, setGuestStarting] = useState(false);
     const loadGeneration = useRef(0);
 
     const accept = useCallback(
@@ -124,6 +126,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }, [accept, state.session]);
 
     const guest = useCallback(async () => {
+        if (guestStarting) return;
+        setGuestStarting(true);
         try {
             accept(await startGuest());
         } catch (error) {
@@ -148,8 +152,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 notice: null,
                 error: failure,
             }));
+        } finally {
+            setGuestStarting(false);
         }
-    }, [accept, refresh, state.session?.providers]);
+    }, [accept, guestStarting, refresh, state.session?.providers]);
 
     const signOut = useCallback(async () => {
         const token = state.session?.authenticated
@@ -193,11 +199,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             refresh,
             startGuest: guest,
             logout: signOut,
+            guestStarting,
             csrfToken: state.session?.authenticated
                 ? (state.session.csrf_token ?? null)
                 : null,
         }),
-        [state, refresh, guest, signOut],
+        [state, refresh, guest, signOut, guestStarting],
     );
     return (
         <AuthContext.Provider value={value}>{children}</AuthContext.Provider>

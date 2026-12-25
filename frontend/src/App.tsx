@@ -93,6 +93,11 @@ function Landing() {
                 citations.
             </p>
             <AuthErrorMessage />
+            {auth.notice && (
+                <p className="notice" role="status">
+                    {auth.notice}
+                </p>
+            )}
             {auth.error && (
                 <div className="notice error" role="alert">
                     <p>
@@ -119,6 +124,8 @@ function Landing() {
                 {auth.session?.guest_enabled && (
                     <button
                         className="button primary"
+                        disabled={auth.guestStarting}
+                        aria-busy={auth.guestStarting}
                         onClick={() => void auth.startGuest()}
                     >
                         Continue as guest
