@@ -214,8 +214,15 @@ describe('authentication shell', () => {
         const link = await screen.findByRole('link', {
             name: 'Continue with Google',
         });
+        const activated = vi.fn();
+        link.addEventListener('click', (event) => {
+            event.preventDefault();
+            activated();
+        });
         await user.tab();
         expect(document.activeElement).toBe(link);
+        await user.keyboard('{Enter}');
+        expect(activated).toHaveBeenCalledOnce();
         expect(link).toHaveAttribute('href', '/api/auth/google/login');
         expect(localStorage.length).toBe(0);
         expect(sessionStorage.length).toBe(0);
