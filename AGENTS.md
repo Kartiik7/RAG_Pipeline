@@ -16,3 +16,5 @@
 - Never log query strings, headers, cookies, or request/response bodies.
 - Never commit secrets; use placeholders in `.env.example`.
 - Do not push commits or open pull requests.
+- Frontend code must keep session, CSRF and personal data in memory only; never use browser storage or render server strings as HTML.
+- Keep frontend requests same-origin and do not add third-party runtime origins, scripts, fonts, analytics, or packages outside the active phase's approved list.

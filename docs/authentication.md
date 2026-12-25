@@ -37,6 +37,8 @@ Set `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GITHUB_CLIENT_ID`, and `GITHUB_
 
 For a different browser origin, set `PUBLIC_BASE_URL` and register the same origin with the callback suffix. Google requests `openid profile`; GitHub requests no additional scopes. Production requires HTTPS and at least one configured provider.
 
+Frontend development uses `http://localhost:5173`. Set `PUBLIC_BASE_URL=http://localhost:5173`, register `http://localhost:5173/api/auth/google/callback` and/or `http://localhost:5173/api/auth/github/callback`, and restart the API. Vite proxies `/api` while preserving the origin.
+
 ## Browser verification checklist (manual; not run here)
 
 1. Start PostgreSQL and apply migrations with the local owner URL: `uv run --project backend alembic upgrade head`.

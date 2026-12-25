@@ -8,6 +8,7 @@ This project is a multi-tenant document intelligence platform for asking questio
 - Python 3.12
 - `uv` 0.13.0
 - Docker with Docker Compose v2 (needed for the local service stack and container checks)
+- Node.js 26.15.1 (frontend tooling; see [`docs/frontend.md`](docs/frontend.md))
 
 ## Local setup
 
@@ -37,6 +38,8 @@ uv run uvicorn --factory --app-dir src rag_platform.main:create_default_app --ho
 ```
 
 Open `http://127.0.0.1:8000/api/livez`. Interactive API documentation is at `http://127.0.0.1:8000/api/docs` in local and test environments.
+
+For the frontend, run Vite at `http://localhost:5173`; its `/api` proxy forwards to this API. See the [frontend guide](docs/frontend.md).
 
 ## Local services and container
 
