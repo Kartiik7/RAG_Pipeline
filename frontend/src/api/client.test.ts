@@ -81,6 +81,20 @@ describe('API client', () => {
             kind: 'invalid_response',
         });
     });
+    it('accepts the backend authenticated guest session shape', async () => {
+        const guestSession = {
+            authenticated: true,
+            user: { kind: 'guest', display_name: null },
+            workspace: { kind: 'guest', name: 'Guest workspace' },
+            csrf_token: 'csrf-token',
+            session_expires_at: new Date(Date.now() + 60_000).toISOString(),
+        };
+        vi.stubGlobal(
+            'fetch',
+            vi.fn().mockResolvedValue(response(200, guestSession)),
+        );
+        await expect(getSession()).resolves.toMatchObject(guestSession);
+    });
     it('times out and does not retry an unsafe request', async () => {
         vi.useFakeTimers();
         const fetch = vi.fn(

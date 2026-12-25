@@ -118,7 +118,7 @@ function Landing() {
                 </div>
             )}
             <div className="actions" aria-label="Sign in options">
-                {auth.session?.providers.map((provider) => (
+                {auth.session?.providers?.map((provider) => (
                     <ProviderLink key={provider} provider={provider} />
                 ))}
                 {auth.session?.guest_enabled && (
@@ -133,7 +133,7 @@ function Landing() {
                 )}
             </div>
             {auth.session &&
-                auth.session.providers.length === 0 &&
+                auth.session.providers?.length === 0 &&
                 !auth.session.guest_enabled && (
                     <p>
                         No sign-in methods are currently available. Please try
@@ -202,7 +202,11 @@ function SignedIn() {
                     {auth.notice}
                 </p>
             )}
-            <h1>Welcome, {user?.display_name}</h1>
+            <h1>
+                {user?.display_name
+                    ? `Welcome, ${user.display_name}`
+                    : 'Welcome'}
+            </h1>
             <p>
                 You are signed in to the <strong>{workspace?.name}</strong>{' '}
                 workspace.

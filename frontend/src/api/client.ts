@@ -2,9 +2,9 @@ export type Provider = 'google' | 'github';
 
 export interface SessionResponse {
     authenticated: boolean;
-    providers: Provider[];
-    guest_enabled: boolean;
-    user?: { kind: 'registered' | 'guest'; display_name: string };
+    providers?: Provider[];
+    guest_enabled?: boolean;
+    user?: { kind: 'registered' | 'guest'; display_name: string | null };
     workspace?: { kind: string; name: string };
     csrf_token?: string;
     session_expires_at?: string;
@@ -36,20 +36,22 @@ function isProvider(value: unknown): value is Provider {
 }
 
 function isSession(value: unknown): value is SessionResponse {
-    if (
-        !isRecord(value) ||
-        typeof value.authenticated !== 'boolean' ||
-        !Array.isArray(value.providers) ||
-        !value.providers.every(isProvider) ||
-        typeof value.guest_enabled !== 'boolean'
-    )
+    if (!isRecord(value) || typeof value.authenticated !== 'boolean')
         return false;
-    if (!value.authenticated)
-        return value.user === undefined && value.workspace === undefined;
+    if (!value.authenticated) {
+        return (
+            Array.isArray(value.providers) &&
+            value.providers.every(isProvider) &&
+            typeof value.guest_enabled === 'boolean' &&
+            value.user === undefined &&
+            value.workspace === undefined
+        );
+    }
     return (
         isRecord(value.user) &&
         (value.user.kind === 'registered' || value.user.kind === 'guest') &&
-        typeof value.user.display_name === 'string' &&
+        (typeof value.user.display_name === 'string' ||
+            value.user.display_name === null) &&
         isRecord(value.workspace) &&
         typeof value.workspace.kind === 'string' &&
         typeof value.workspace.name === 'string' &&

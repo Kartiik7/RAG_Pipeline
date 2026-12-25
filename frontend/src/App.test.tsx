@@ -12,12 +12,15 @@ const anon = {
 };
 const signed = {
     authenticated: true,
-    providers: ['google'],
-    guest_enabled: true,
-    user: { kind: 'guest', display_name: '<img src=x onerror=alert(1)>' },
-    workspace: { kind: 'guest', name: 'Temporary workspace' },
+    user: { kind: 'guest', display_name: null },
+    workspace: { kind: 'guest', name: 'Guest workspace' },
     csrf_token: 'csrf-private',
     session_expires_at: new Date(Date.now() + 60_000).toISOString(),
+};
+const signedRegistered = {
+    ...signed,
+    user: { kind: 'registered', display_name: '<img src=x onerror=alert(1)>' },
+    workspace: { kind: 'personal', name: 'Private workspace' },
 };
 function mockFetch(handler: (url: string, init?: RequestInit) => unknown) {
     vi.stubGlobal(
@@ -84,7 +87,7 @@ describe('authentication shell', () => {
             screen.queryByRole('button', { name: /guest/i }),
         ).not.toBeInTheDocument();
     });
-    it('starts guest once and renders server names as text', async () => {
+    it('starts guest once and displays the guest workspace', async () => {
         const calls: string[] = [];
         mockFetch((url, init) => {
             calls.push(`${url}:${init?.method ?? 'GET'}`);
@@ -100,15 +103,20 @@ describe('authentication shell', () => {
         expect(
             await screen.findByRole('heading', { name: /welcome/i }),
         ).toBeInTheDocument();
-        expect(
-            screen.getByText('<img src=x onerror=alert(1)>'),
-        ).toBeInTheDocument();
-        expect(screen.getByText('Temporary workspace')).toBeInTheDocument();
-        expect(document.querySelector('img')).toBeNull();
+        expect(screen.getByText('Guest workspace')).toBeInTheDocument();
         expect(
             calls.filter((call) => call === '/api/auth/guest:POST'),
         ).toHaveLength(1);
         expect(screen.getByText(/temporary data/i)).toBeInTheDocument();
+    });
+    it('renders a registered display name literally as text', async () => {
+        mockFetch(() => ({ status: 200, body: signedRegistered }));
+        renderApp();
+        expect(
+            await screen.findByText('<img src=x onerror=alert(1)>'),
+        ).toBeInTheDocument();
+        expect(screen.getByText('Private workspace')).toBeInTheDocument();
+        expect(document.querySelector('img')).toBeNull();
     });
     it('blocks duplicate guest posts while one is pending', async () => {
         let complete!: (value: unknown) => void;
@@ -294,11 +302,17 @@ describe('authentication shell', () => {
         expect(screen.queryByRole('button', { name: 'Sign out' })).toBeNull();
     });
     it('treats a 401 from logout as signed out', async () => {
-        mockFetch((url) =>
-            url.endsWith('/session')
-                ? { status: 200, body: signed }
-                : { status: 401, body: { error: { code: 'unauthorized' } } },
-        );
+        let sessions = 0;
+        mockFetch((url) => {
+            if (url.endsWith('/session')) {
+                sessions += 1;
+                return {
+                    status: 200,
+                    body: sessions === 1 ? signed : anon,
+                };
+            }
+            return { status: 401, body: { error: { code: 'unauthorized' } } };
+        });
         const user = userEvent.setup();
         renderApp();
         await user.click(

@@ -139,11 +139,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                           'The service could not be reached.',
                       );
             if (failure.status === 401) {
-                accept({
-                    authenticated: false,
-                    providers: state.session?.providers ?? [],
-                    guest_enabled: false,
-                });
+                await refresh();
                 return;
             }
             if (failure.code === 'csrf_failed') await refresh();
@@ -155,7 +151,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         } finally {
             setGuestStarting(false);
         }
-    }, [accept, guestStarting, refresh, state.session?.providers]);
+    }, [accept, guestStarting, refresh]);
 
     const signOut = useCallback(async () => {
         const token = state.session?.authenticated
@@ -164,14 +160,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         if (!token) return;
         try {
             await apiLogout(token);
-            accept(
-                {
-                    authenticated: false,
-                    providers: state.session?.providers ?? [],
-                    guest_enabled: state.session?.guest_enabled ?? false,
-                },
-                'You have signed out.',
-            );
+            accept(await getSession(), 'You have signed out.');
         } catch (error) {
             const failure =
                 error instanceof ApiError
@@ -180,12 +169,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                           'network',
                           'The service could not be reached.',
                       );
-            if (failure.status === 401)
-                accept({
-                    authenticated: false,
-                    providers: state.session?.providers ?? [],
-                    guest_enabled: false,
-                });
+            if (failure.status === 401) await refresh();
             else {
                 if (failure.code === 'csrf_failed') await refresh();
                 setState((previous) => ({ ...previous, error: failure }));
