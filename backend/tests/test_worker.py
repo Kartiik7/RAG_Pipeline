@@ -1,0 +1,304 @@
+import asyncio
+import logging
+import signal
+import sys
+from datetime import UTC, datetime, timedelta
+from typing import Any, cast
+from uuid import uuid4
+
+import pytest
+from pydantic import SecretStr
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from rag_platform.core.config import WorkerSettings
+from rag_platform.core.request_context import JsonLogFormatter
+from rag_platform.jobs.enqueue import Job
+from rag_platform.jobs.registry import (
+    JobDefinition,
+    JobRegistry,
+    PermanentJobError,
+    TransientJobError,
+)
+from rag_platform.worker import runtime
+from rag_platform.worker.runtime import WorkerRuntime, _check_event_loop
+
+pytestmark = pytest.mark.unit
+
+
+def _settings(**values: Any) -> WorkerSettings:
+    return WorkerSettings(
+        worker_database_url=SecretStr(
+            "postgresql+psycopg://rag_worker:private-password@localhost/rag_platform"
+        ),
+        **values,
+    )
+
+
+def _job(job_type: str = "test.failure") -> Job:
+    return Job(
+        uuid4(),
+        uuid4(),
+        job_type,
+        {"identifier": "private-payload"},
+        1,
+        3,
+        datetime.now(UTC),
+        "lease-owner",
+        "request-id",
+    )
+
+
+def test_worker_settings_rejects_missing_database_url() -> None:
+    with pytest.raises(ValueError, match="WORKER_DATABASE_URL is required"):
+        WorkerSettings.model_validate({})
+
+
+def test_worker_settings_rejects_insecure_nonlocal_database_url() -> None:
+    with pytest.raises(ValueError, match="secure sslmode"):
+        WorkerSettings(
+            environment="production",
+            worker_database_url=SecretStr("postgresql+psycopg://worker:secret@db/app"),
+        )
+
+
+def test_worker_event_loop_factory_uses_selector_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag_platform.worker import __main__ as entrypoint
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert isinstance(entrypoint._event_loop_factory(), asyncio.SelectorEventLoop)
+
+
+def test_proactor_guard_logs_fix_and_refuses_worker_start(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.ERROR, logger="rag_platform.worker"):
+        with pytest.raises(RuntimeError, match="Windows event loop"):
+            _check_event_loop(cast(AsyncEngine, object()), "ProactorEventLoop")
+    assert len(caplog.records) == 1
+    assert "SelectorEventLoop" in caplog.records[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_wake_listener_coalesces_signal_and_ignores_malformed_input() -> None:
+    worker = WorkerRuntime(_settings(), cast(AsyncEngine, object()))
+    await worker.start_listener(host="127.0.0.1", port=0)
+    assert worker._server is not None
+    port = cast(Any, worker._server).sockets[0].getsockname()[1]
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"WW")
+        await writer.drain()
+        await reader.read()
+        writer.close()
+        await writer.wait_closed()
+        assert not worker.wake_event.is_set()
+
+        for _ in range(4):
+            _, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(b"W")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+        await asyncio.sleep(0)
+        assert worker.wake_event.is_set()
+        assert await worker._wait_for_activity(0) == "wake"
+        assert not worker.wake_event.is_set()
+    finally:
+        worker._server.close()
+        await worker._server.wait_closed()
+
+
+@pytest.mark.asyncio
+async def test_second_shutdown_signal_forces_exit(monkeypatch: pytest.MonkeyPatch) -> None:
+    registrations: dict[signal.Signals, Any] = {}
+
+    def fake_signal(number: signal.Signals, handler: Any) -> Any:
+        previous = registrations.get(number, signal.SIG_DFL)
+        registrations[number] = handler
+        return previous
+
+    monkeypatch.setattr(cast(Any, runtime).signal, "signal", fake_signal)
+    loop = asyncio.get_running_loop()
+    stop_event = asyncio.Event()
+    restore = runtime.install_shutdown_handlers(loop, stop_event, platform="win32")
+    handler = registrations[signal.SIGINT]
+    handler(signal.SIGINT, None)
+    await asyncio.sleep(0)
+    assert stop_event.is_set()
+    with pytest.raises(KeyboardInterrupt):
+        handler(signal.SIGINT, None)
+    restore()
+
+
+@pytest.mark.asyncio
+async def test_worker_logs_do_not_include_payload_or_exception_message(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def handler(context: Any, payload: Any) -> None:
+        del context, payload
+        raise RuntimeError("private-payload postgresql://worker:private-password SELECT secret")
+
+    registry = JobRegistry()
+
+    class Payload:
+        @classmethod
+        def model_validate(cls, value: Any) -> Any:
+            return value
+
+    registry.register("test.failure", JobDefinition(cast(Any, Payload), 1, handler=handler))
+
+    async def retry(*args: Any, **kwargs: Any) -> bool:
+        del args, kwargs
+        return True
+
+    monkeypatch.setattr(runtime, "schedule_retry", retry)
+    worker = WorkerRuntime(_settings(), cast(AsyncEngine, object()), registry=registry)
+    with caplog.at_level(logging.INFO, logger="rag_platform.worker"):
+        await worker.execute(_job())
+    lines = "\n".join(JsonLogFormatter().format(record) for record in caplog.records)
+    assert '"exception_class":"RuntimeError"' in lines
+    for private in ("private-payload", "private-password", "SELECT secret", "postgresql://"):
+        assert private not in lines
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("raised", "expected_code"),
+    [
+        (PermanentJobError("invalid_payload"), "invalid_payload"),
+        (TransientJobError("transient_error"), "transient_error"),
+    ],
+)
+async def test_worker_failure_classes_use_only_fixed_error_codes(
+    monkeypatch: pytest.MonkeyPatch,
+    raised: Exception,
+    expected_code: str,
+) -> None:
+    async def handler(context: Any, payload: Any) -> None:
+        del context, payload
+        raise raised
+
+    class Payload:
+        @classmethod
+        def model_validate(cls, value: Any) -> Any:
+            return value
+
+    registry = JobRegistry()
+    registry.register("test.failure", JobDefinition(cast(Any, Payload), 1, handler=handler))
+    finalized: list[str] = []
+
+    async def finalize(*args: Any, **kwargs: Any) -> bool:
+        del kwargs
+        finalized.append(cast(str, args[3]))
+        return True
+
+    monkeypatch.setattr(runtime, "fail_permanent", finalize)
+    monkeypatch.setattr(runtime, "schedule_retry", finalize)
+    worker = WorkerRuntime(_settings(), cast(AsyncEngine, object()), registry=registry)
+    await worker.execute(_job())
+    assert finalized == [expected_code]
+
+
+@pytest.mark.asyncio
+async def test_worker_timeout_schedules_fixed_timeout_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def handler(context: Any, payload: Any) -> None:
+        del context, payload
+        await asyncio.Event().wait()
+
+    class Payload:
+        @classmethod
+        def model_validate(cls, value: Any) -> Any:
+            return value
+
+    registry = JobRegistry()
+    registry.register("test.slow", JobDefinition(cast(Any, Payload), 0.001, handler=handler))
+    job = _job("test.slow")
+    scheduled: list[str] = []
+
+    async def schedule(*args: Any, **kwargs: Any) -> bool:
+        del kwargs
+        scheduled.append(cast(str, args[3]))
+        return True
+
+    monkeypatch.setattr(runtime, "schedule_retry", schedule)
+    worker = WorkerRuntime(_settings(), cast(AsyncEngine, object()), registry=registry)
+    await worker.execute(job)
+    assert scheduled == ["timeout"]
+
+
+@pytest.mark.asyncio
+async def test_purge_failure_does_not_stop_worker_and_logs_no_message(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def failed_purge(*args: Any, **kwargs: Any) -> int:
+        del args, kwargs
+        raise RuntimeError("private-password postgresql://secret SELECT private-payload")
+
+    monkeypatch.setattr(runtime, "purge_expired", failed_purge)
+    worker = WorkerRuntime(_settings(), cast(AsyncEngine, object()))
+    with caplog.at_level(logging.WARNING, logger="rag_platform.worker"):
+        await worker.maintain()
+    line = JsonLogFormatter().format(caplog.records[0])
+    assert '"exception_class":"RuntimeError"' in line
+    for private in ("private-password", "postgresql://", "SELECT private-payload"):
+        assert private not in line
+
+
+@pytest.mark.asyncio
+async def test_worker_idle_wait_does_not_query_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    database_calls: list[str] = []
+    now = datetime.now(UTC)
+    settings = _settings(worker_sweep_seconds=3600, worker_maintenance_seconds=3600)
+
+    class DummyEngine:
+        async def dispose(self) -> None:
+            return None
+
+    worker = WorkerRuntime(settings, cast(AsyncEngine, DummyEngine()), clock=lambda: now)
+
+    async def no_op(self: WorkerRuntime) -> None:
+        del self
+
+    async def recovery(*args: Any, **kwargs: Any) -> int:
+        del args, kwargs
+        database_calls.append("recovery")
+        return 0
+
+    async def purge(*args: Any, **kwargs: Any) -> int:
+        del args, kwargs
+        database_calls.append("purge")
+        return 0
+
+    async def claim(*args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+        database_calls.append("claim")
+        return None
+
+    async def next_job(*args: Any, **kwargs: Any) -> None:
+        del args, kwargs
+        database_calls.append("next-wakeup")
+        return None
+
+    async def idle_wait(self: WorkerRuntime, timeout: float) -> str:
+        nonlocal now
+        del timeout
+        now += timedelta(minutes=10)
+        self.stop_event.set()
+        return "stop"
+
+    monkeypatch.setattr(WorkerRuntime, "verify_role", no_op)
+    monkeypatch.setattr(WorkerRuntime, "start_listener", no_op)
+    monkeypatch.setattr(WorkerRuntime, "_wait_for_activity", idle_wait)
+    monkeypatch.setattr(runtime, "recover_expired_leases", recovery)
+    monkeypatch.setattr(runtime, "purge_expired", purge)
+    monkeypatch.setattr(runtime, "claim_next", claim)
+    monkeypatch.setattr(runtime, "next_wakeup_time", next_job)
+    monkeypatch.setattr(runtime, "install_shutdown_handlers", lambda *args: lambda: None)
+    await worker.run()
+    assert database_calls == ["recovery", "purge", "claim", "next-wakeup"]
