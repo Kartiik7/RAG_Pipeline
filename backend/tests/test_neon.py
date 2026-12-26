@@ -27,6 +27,7 @@ from rag_platform.db.transactions import (
     tenant_transaction,
     user_transaction,
 )
+from rag_platform.jobs.queue import claim_next, complete, heartbeat, schedule_retry
 from rag_platform.main import create_app
 
 pytestmark = pytest.mark.neon
@@ -203,6 +204,151 @@ async def test_neon_worker_role_is_restricted_through_pooler(app_engine: AsyncEn
             await connection.execute("DELETE FROM workspaces WHERE id=:id", {"id": tenant_id})
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_neon_worker_claim_heartbeat_retry_and_fencing(app_engine: AsyncEngine) -> None:
+    password = os.environ.get("RAG_WORKER_PASSWORD")
+    if not password:
+        pytest.skip("Neon worker password is not configured.")
+    worker_engine = create_database_engine(
+        Settings(
+            environment="test",
+            database_url=SecretStr(_pooled_engine_url("rag_worker", password)),
+            database_pool_size=1,
+        )
+    )
+    assert worker_engine is not None
+    tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
+    await _create_workspace(app_engine, tenant_id, user_id)
+    now = datetime.now(UTC)
+    try:
+        async with tenant_transaction(app_engine, tenant_id) as connection:
+            await connection.execute(
+                "INSERT INTO jobs (tenant_id, type, payload, request_id, run_after) "
+                "VALUES (:tenant, 'neon.queue-check', '{}'::jsonb, 'neon-queue-check', :now)",
+                {"tenant": tenant_id, "now": now},
+            )
+        first = await claim_next(worker_engine, "neon-worker-a", now=now)
+        assert first is not None and first.attempts == 1
+        assert await heartbeat(
+            worker_engine, first, "neon-worker-a", now=now + timedelta(seconds=1)
+        )
+        assert await schedule_retry(
+            worker_engine,
+            first,
+            "neon-worker-a",
+            "transient_error",
+            now=now + timedelta(seconds=2),
+            delay_seconds=0,
+        )
+        second = await claim_next(worker_engine, "neon-worker-b", now=now + timedelta(seconds=2))
+        assert second is not None and second.id == first.id and second.attempts == 2
+        assert not await complete(
+            worker_engine, first, "neon-worker-a", now=now + timedelta(seconds=3)
+        )
+        assert await complete(
+            worker_engine, second, "neon-worker-b", now=now + timedelta(seconds=3)
+        )
+    finally:
+        async with tenant_transaction(app_engine, tenant_id, user_id) as connection:
+            await connection.execute("DELETE FROM workspaces WHERE id=:id", {"id": tenant_id})
+        await worker_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_neon_worker_purge_removes_expired_guest_and_preserves_live_tenant(
+    app_engine: AsyncEngine,
+) -> None:
+    password = os.environ.get("RAG_WORKER_PASSWORD")
+    if not password:
+        pytest.skip("Neon worker password is not configured.")
+    worker_engine = create_database_engine(
+        Settings(
+            environment="test",
+            database_url=SecretStr(_pooled_engine_url("rag_worker", password)),
+            database_pool_size=1,
+        )
+    )
+    assert worker_engine is not None
+    now = datetime.now(UTC)
+    expired_user, live_user = uuid.uuid4(), uuid.uuid4()
+    expired_tenant, live_tenant = uuid.uuid4(), uuid.uuid4()
+    async with system_transaction(app_engine) as connection:
+        await connection.execute(
+            "INSERT INTO users (id, kind, created_at, expires_at) "
+            "VALUES (:expired_user, 'guest', :created, :expired), "
+            "(:live_user, 'registered', :created, NULL)",
+            {
+                "expired_user": expired_user,
+                "live_user": live_user,
+                "created": now - timedelta(days=2),
+                "expired": now - timedelta(seconds=1),
+            },
+        )
+        await connection.execute(
+            "INSERT INTO sessions (user_id, token_hash, csrf_token, created_at, last_seen_at, "
+            "expires_at) VALUES (:expired_user, :expired_hash, 'expired', :created, :created, "
+            ":expired), (:live_user, :live_hash, 'live', :created, :created, :live_expiry)",
+            {
+                "expired_user": expired_user,
+                "live_user": live_user,
+                "expired_hash": hashlib.sha256(uuid.uuid4().bytes).digest(),
+                "live_hash": hashlib.sha256(uuid.uuid4().bytes).digest(),
+                "created": now - timedelta(days=2),
+                "expired": now - timedelta(seconds=1),
+                "live_expiry": now + timedelta(days=1),
+            },
+        )
+    for tenant_id, user_id, kind, expiry in (
+        (expired_tenant, expired_user, "guest", now - timedelta(seconds=1)),
+        (live_tenant, live_user, "personal", None),
+    ):
+        async with tenant_transaction(app_engine, tenant_id, user_id) as connection:
+            await connection.execute(
+                "INSERT INTO workspaces (id, kind, name, created_at, expires_at) "
+                "VALUES (:tenant, :kind, 'neon-purge-check', :created, :expiry)",
+                {
+                    "tenant": tenant_id,
+                    "kind": kind,
+                    "created": now - timedelta(days=2),
+                    "expiry": expiry,
+                },
+            )
+            await connection.execute(
+                "INSERT INTO memberships (tenant_id, user_id, role) "
+                "VALUES (:tenant, :user, 'owner')",
+                {"tenant": tenant_id, "user": user_id},
+            )
+    try:
+        await purge_expired(worker_engine, now=now, batch_size=1000)
+        async with system_transaction(app_engine) as connection:
+            assert (
+                await connection.execute(
+                    "SELECT id FROM users WHERE id=:user", {"user": expired_user}
+                )
+            ).all() == []
+            assert (
+                await connection.execute("SELECT id FROM users WHERE id=:user", {"user": live_user})
+            ).all() == [(live_user,)]
+            assert (
+                await connection.execute(
+                    "SELECT expires_at FROM sessions WHERE user_id=:user", {"user": live_user}
+                )
+            ).all() == [(now + timedelta(days=1),)]
+        async with tenant_transaction(app_engine, live_tenant, live_user) as connection:
+            assert (await connection.execute("SELECT id FROM workspaces")).all() == [(live_tenant,)]
+    finally:
+        async with tenant_transaction(app_engine, live_tenant, live_user) as connection:
+            await connection.execute("DELETE FROM workspaces WHERE id=:id", {"id": live_tenant})
+        # Expired tenant/user rows are removed by the worker purge; cleanup remains safe if the
+        # purge failed before it reached this test's guest.
+        async with tenant_transaction(app_engine, expired_tenant, expired_user) as connection:
+            await connection.execute("DELETE FROM workspaces WHERE id=:id", {"id": expired_tenant})
+        async with system_transaction(app_engine) as connection:
+            await connection.execute("DELETE FROM users WHERE id=:id", {"id": expired_user})
+            await connection.execute("DELETE FROM users WHERE id=:id", {"id": live_user})
+        await worker_engine.dispose()
 
 
 @pytest.mark.asyncio
