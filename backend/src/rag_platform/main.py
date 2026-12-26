@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -13,6 +15,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from rag_platform.api.auth import create_auth_router
 from rag_platform.api.routes import create_api_router
 from rag_platform.core.config import Settings
+from rag_platform.core.database_logging import log_database_failure
 from rag_platform.core.errors import ApiError
 from rag_platform.core.limiting import RateLimitMiddleware, SlidingWindowLimiter
 from rag_platform.core.request_context import (
@@ -21,6 +24,12 @@ from rag_platform.core.request_context import (
     request_id_var,
 )
 from rag_platform.db.engine import create_database_engine
+
+logger = logging.getLogger("rag_platform.database")
+
+
+def _running_loop_class_name() -> str:
+    return asyncio.get_running_loop().__class__.__name__
 
 
 def _error(
@@ -71,6 +80,11 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        if engine is not None and _running_loop_class_name() == "ProactorEventLoop":
+            logger.error(
+                "Unsupported ProactorEventLoop; start uvicorn with "
+                "--loop asyncio:SelectorEventLoop."
+            )
         yield
         if engine is not None:
             await engine.dispose()
@@ -138,7 +152,7 @@ def create_app(
         request: Request,
         exc: Exception,
     ) -> Response:
-        del exc
+        log_database_failure(exc)
         if request.url.path in {
             "/api/auth/google/callback",
             "/api/auth/github/callback",

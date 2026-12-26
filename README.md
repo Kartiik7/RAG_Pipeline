@@ -34,7 +34,7 @@ uv run pytest
 Start the API locally:
 
 ```powershell
-uv run uvicorn --factory --app-dir src rag_platform.main:create_default_app --host 127.0.0.1 --port 8000 --no-access-log
+uv run uvicorn --factory --app-dir src rag_platform.main:create_default_app --host 127.0.0.1 --port 8000 --no-access-log --loop asyncio:SelectorEventLoop
 ```
 
 Open `http://127.0.0.1:8000/api/livez`. Interactive API documentation is at `http://127.0.0.1:8000/api/docs` in local and test environments.

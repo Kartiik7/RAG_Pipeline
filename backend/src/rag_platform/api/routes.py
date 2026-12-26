@@ -5,6 +5,7 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from rag_platform.core.config import Settings
+from rag_platform.core.database_logging import log_database_failure
 from rag_platform.db.transactions import system_transaction
 
 
@@ -26,7 +27,8 @@ def create_api_router(settings: Settings, engine: AsyncEngine | None) -> APIRout
             async with system_transaction(engine) as connection:
                 await connection.execute("SELECT set_config('statement_timeout', '1500ms', true)")
                 await connection.execute("SELECT 1")
-        except (DBAPIError, SQLAlchemyTimeoutError):
+        except (DBAPIError, SQLAlchemyTimeoutError) as exc:
+            log_database_failure(exc)
             return JSONResponse(
                 {"status": "unavailable", "checks": {"postgres": "down"}},
                 status_code=503,

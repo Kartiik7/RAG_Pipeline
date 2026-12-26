@@ -2,9 +2,11 @@ import asyncio
 import base64
 import hashlib
 import os
+import sys
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, date, datetime, timedelta
+from typing import cast
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -52,6 +54,26 @@ async def engine(test_database_url: str) -> AsyncIterator[AsyncEngine]:
         yield database_engine
     finally:
         await database_engine.dispose()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows event-loop compatibility check")
+def test_async_psycopg_requires_selector_event_loop_on_windows(test_database_url: str) -> None:
+    settings = Settings(environment="test", database_url=SecretStr(test_database_url))
+    proactor_loop_name = "ProactorEventLoop"
+    proactor_event_loop = getattr(asyncio, proactor_loop_name)
+
+    async def query() -> int | None:
+        database_engine = create_database_engine(settings)
+        assert database_engine is not None
+        try:
+            async with database_engine.connect() as connection:
+                return cast(int | None, await connection.scalar(text("SELECT 1")))
+        finally:
+            await database_engine.dispose()
+
+    with pytest.raises(psycopg.InterfaceError):
+        asyncio.run(query(), loop_factory=proactor_event_loop)
+    assert asyncio.run(query(), loop_factory=asyncio.SelectorEventLoop) == 1
 
 
 @pytest.fixture(scope="session")
