@@ -1106,6 +1106,39 @@ async def test_worker_jobs_are_cross_tenant_but_workspace_data_stays_context_sco
 
 
 @pytest.mark.asyncio
+async def test_app_jobs_are_tenant_scoped_and_have_no_update_or_delete_grants(
+    engine: AsyncEngine,
+) -> None:
+    tenant_a, tenant_b = uuid.uuid4(), uuid.uuid4()
+    user_a, user_b = uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_a, user_a, name="jobs-a")
+    await create_workspace(engine, tenant_b, user_b, name="jobs-b")
+    async with tenant_transaction(engine, tenant_a) as connection:
+        result = await connection.execute(
+            "INSERT INTO jobs (tenant_id, type, payload, request_id) "
+            "VALUES (:tenant, 'test.scope', '{}'::jsonb, 'scope-a') RETURNING id",
+            {"tenant": tenant_a},
+        )
+        own_job = result.scalar_one()
+        assert (await connection.execute("SELECT tenant_id FROM jobs")).all() == [(tenant_a,)]
+    with pytest.raises(DBAPIError):
+        async with tenant_transaction(engine, tenant_a) as connection:
+            await connection.execute(
+                "INSERT INTO jobs (tenant_id, type, payload, request_id) "
+                "VALUES (:tenant, 'test.scope', '{}'::jsonb, 'scope-b')",
+                {"tenant": tenant_b},
+            )
+    with pytest.raises(DBAPIError):
+        async with tenant_transaction(engine, tenant_a) as connection:
+            await connection.execute(
+                "UPDATE jobs SET status='failed' WHERE id=:id", {"id": own_job}
+            )
+    with pytest.raises(DBAPIError):
+        async with tenant_transaction(engine, tenant_a) as connection:
+            await connection.execute("DELETE FROM jobs WHERE id=:id", {"id": own_job})
+
+
+@pytest.mark.asyncio
 async def test_queue_claimers_get_distinct_due_jobs_in_order(engine: AsyncEngine) -> None:
     tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
     await create_workspace(engine, tenant_id, user_id, name="queue-order")
