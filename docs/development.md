@@ -35,6 +35,11 @@ Copy-Item .env.example .env
 | `NEON_POOLED_URL` | Neon tests | Pooled URL template for the Neon `dev` branch |
 | `DATABASE_POOL_SIZE`, `DATABASE_MAX_OVERFLOW` | API | SQLAlchemy pool sizing |
 | `DATABASE_POOL_TIMEOUT_SECONDS`, `DATABASE_CONNECT_TIMEOUT_SECONDS` | API | Pool checkout and connection timeouts |
+| `WORKER_DATABASE_URL` | Worker | Restricted `rag_worker` connection; local direct URL and secure SSL mode outside local/test |
+| `WORKER_WAKE_ADDRESS` | API | Optional private worker signal address, normally `worker:8765` in Compose |
+| `WORKER_WAKE_HOST`, `WORKER_WAKE_PORT` | Worker | Private listener bind address; default `127.0.0.1:8765` |
+| `WORKER_LEASE_SECONDS`, `WORKER_HEARTBEAT_SECONDS` | Worker | Lease and heartbeat cadence; defaults 120 and 30 seconds |
+| `WORKER_SWEEP_SECONDS`, `WORKER_MAINTENANCE_SECONDS` | Worker | Recovery and expired-guest maintenance cadence; defaults one hour |
 | `PUBLIC_BASE_URL` | API | Browser origin used by OAuth callbacks and origin checks |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | API | Optional Google OAuth application settings |
 | `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | API | Optional GitHub OAuth application settings |
@@ -90,6 +95,8 @@ docker compose down
 ```
 
 The default stack starts PostgreSQL 17.11 and Qdrant 1.20.4; both ports bind to `127.0.0.1`. The API container is opt-in under the `app` profile.
+
+The `app` profile also starts the separate durable-job worker. Its wake listener is exposed only on the Compose network, never published to the host. For local processes, start the worker from `backend` with `uv run --env-file ../.env python -m rag_platform.worker`; see [`worker.md`](worker.md).
 
 To discard the local database and Qdrant data and rebuild the stack from scratch:
 

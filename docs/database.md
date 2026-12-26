@@ -13,6 +13,7 @@ PostgreSQL is the source of truth. SQLAlchemy Core is used for API connections; 
 | `sessions` | `id uuid`, `user_id uuid`, `token_hash bytea`, `csrf_token`, `created_at`, `last_seen_at`, `expires_at` | unique token hash, cascading user FK, user and expiry indexes; identity exception |
 | `auth_flows` | `id uuid`, binding and state hashes, PKCE verifier, provider, timestamps | unique hashes, provider check, expiry index; identity exception |
 | `quota_usage` | `subject`, `quota_name`, `window_start`, `count` | composite primary key, nonnegative count; identity exception |
+| `jobs` | `id`, `tenant_id`, `type`, `payload`, status/attempt fields, lease/heartbeat fields, fixed error kind/code, dedupe key, request ID, lifecycle timestamps | tenant-owned, forced RLS; `rag_app` inserts/selects its tenant; `rag_worker` has the only cross-tenant queue policy and restricted scheduling updates |
 
 UUID primary keys default to `gen_random_uuid()`; timestamps use `timestamptz`. No email is stored. Workspaces are tenants; the `tenant_id` column references `workspaces(id)`.
 
@@ -20,7 +21,8 @@ UUID primary keys default to `gen_random_uuid()`; timestamps use `timestamptz`. 
 
 - The database owner provisions roles and owns schema objects. It is never used by the API.
 - `rag_app` is the API role and has no superuser, role-creation, database-creation, replication or RLS-bypass privilege. It owns no objects.
-- `rag_worker` is provisioned with the same restricted attributes and no table privileges. A cross-tenant maintenance path remains for Phase 5.
+- `rag_worker` is provisioned with the same restricted attributes; migration `0003` adds only the queue and scheduled-purge privileges described below.
+- Migration `0003` grants `rag_worker` cross-tenant `SELECT` and limited `UPDATE` on `jobs` only. Workspace and membership policies retain their existing tenant/user predicates for the worker's scheduled purge; identity-table privileges are limited to the columns and deletes needed by `purge_expired`.
 - `system_transaction()` is for identity lookups. `user_transaction(user_id)` can read only the caller's memberships and corresponding workspaces. `tenant_transaction(tenant_id, user_id)` sets a required UUID tenant context.
 - Tenant and user settings use transaction-local `set_config(..., true)`. No session-level `SET` is used. The role guard rejects superusers and `BYPASSRLS` outside tests.
 - RLS is enabled and forced for `workspaces` and `memberships`. `workspaces` is separately classified as the tenant root; its select policy exposes the shared `demo` workspace for read access while its write policies remain tenant-scoped. `users`, `identities`, `sessions`, `auth_flows` and `quota_usage` form the explicit identity exception and have least-privilege grants to `rag_app`.
@@ -34,6 +36,10 @@ Classify every application table in one of three categories:
 3. **Identity exception:** has no `tenant_id` and is listed in `IDENTITY_EXCEPTION_TABLES` (`users`, `identities`, `sessions`, `auth_flows`, `quota_usage`).
 
 Database tests reject unclassified tables, verify forced RLS for tenant-owned and tenant-root tables, and include meta-tests for unprotected and unclassified tables. Later tenant tables must cascade from `workspaces`; later phases clean related files and index entries.
+
+## Background jobs (Phase 5)
+
+`jobs` is tenant-owned. The API creates rows through `tenant_transaction` in the same transaction as the operation that requires the work. The worker's cross-tenant policy is deliberately limited to queue claim and scheduling; it must use `tenant_transaction(job.tenant_id)` for tenant data. The exact-set guard requires the cross-tenant worker policy table set to `{jobs}`. See [`docs/worker.md`](worker.md) for lease, retry, and runtime details.
 
 ## Local provisioning and migration
 

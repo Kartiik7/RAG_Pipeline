@@ -10,7 +10,6 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from rag_platform.api.dependencies import purge_expired
@@ -19,6 +18,7 @@ from rag_platform.db.engine import create_database_engine
 from rag_platform.db.guards import (
     IDENTITY_EXCEPTION_TABLES,
     TENANT_ROOT_TABLES,
+    cross_tenant_policy_tables,
     tenant_table_violations,
     unclassified_unscoped_tables,
 )
@@ -40,6 +40,26 @@ def _pooled_engine_url(role: str, password: str) -> str:
         password=password,
     )
     return url.render_as_string(hide_password=False)
+
+
+async def _create_workspace(
+    engine: AsyncEngine,
+    tenant_id: uuid.UUID,
+    user_id: uuid.UUID,
+) -> None:
+    async with system_transaction(engine) as connection:
+        await connection.execute(
+            "INSERT INTO users (id, kind) VALUES (:id, 'registered')", {"id": user_id}
+        )
+    async with tenant_transaction(engine, tenant_id, user_id) as connection:
+        await connection.execute(
+            "INSERT INTO workspaces (id, kind, name) VALUES (:id, 'personal', 'worker-check')",
+            {"id": tenant_id},
+        )
+        await connection.execute(
+            "INSERT INTO memberships (tenant_id, user_id, role) VALUES (:tenant, :user, 'owner')",
+            {"tenant": tenant_id, "user": user_id},
+        )
 
 
 @pytest_asyncio.fixture
@@ -138,7 +158,7 @@ async def test_neon_pool_context_hygiene_and_catalog_guard(app_engine: AsyncEngi
 
 
 @pytest.mark.asyncio
-async def test_neon_worker_role_is_restricted_through_pooler() -> None:
+async def test_neon_worker_role_is_restricted_through_pooler(app_engine: AsyncEngine) -> None:
     template = os.environ.get("NEON_POOLED_URL")
     password = os.environ.get("RAG_WORKER_PASSWORD")
     if not template or not password:
@@ -162,8 +182,25 @@ async def test_neon_worker_role_is_restricted_through_pooler() -> None:
             ).one()
             assert role == ("rag_worker", False, False)
             assert await connection.scalar(text("SELECT 1")) == 1
-            with pytest.raises(DBAPIError):
-                await connection.execute(text("SELECT id FROM workspaces"))
+            assert (await connection.execute(text("SELECT id FROM workspaces"))).all() == []
+            assert (await connection.execute(text("SELECT id FROM memberships"))).all() == []
+            assert await connection.scalar(text("SELECT count(*) FROM jobs")) >= 0
+            policies = await connection.execute(
+                text(
+                    "SELECT tablename, qual, with_check FROM pg_policies "
+                    "WHERE schemaname='public' AND 'rag_worker'=ANY(roles)"
+                )
+            )
+            assert cross_tenant_policy_tables([tuple(row) for row in policies.all()]) == {"jobs"}
+
+        tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
+        await _create_workspace(app_engine, tenant_id, user_id)
+        async with tenant_transaction(engine, tenant_id, user_id) as connection:
+            assert (await connection.execute("SELECT id FROM workspaces")).all() == [(tenant_id,)]
+        async with system_transaction(engine) as connection:
+            assert (await connection.execute("SELECT id FROM workspaces")).all() == []
+        async with tenant_transaction(app_engine, tenant_id, user_id) as connection:
+            await connection.execute("DELETE FROM workspaces WHERE id=:id", {"id": tenant_id})
     finally:
         await engine.dispose()
 

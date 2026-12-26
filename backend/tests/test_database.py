@@ -17,7 +17,7 @@ from alembic import command
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
 from psycopg import sql
-from pydantic import SecretStr
+from pydantic import BaseModel, SecretStr
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 from rag_platform.api.dependencies import Principal, consume_quota, purge_expired, resolve_tenant
 from rag_platform.core.config import Settings
 from rag_platform.core.errors import ApiError
+from rag_platform.core.request_context import request_id_var
 from rag_platform.db.engine import create_database_engine
 from rag_platform.db.guards import (
     IDENTITY_EXCEPTION_TABLES,
@@ -39,6 +40,16 @@ from rag_platform.db.transactions import (
     tenant_transaction,
     user_transaction,
 )
+from rag_platform.jobs.enqueue import enqueue_job
+from rag_platform.jobs.queue import (
+    claim_next,
+    complete,
+    fail_permanent,
+    heartbeat,
+    recover_expired_leases,
+    schedule_retry,
+)
+from rag_platform.jobs.registry import JobDefinition, JobRegistry
 from rag_platform.main import create_app
 
 pytestmark = pytest.mark.db
@@ -1090,6 +1101,272 @@ async def test_worker_jobs_are_cross_tenant_but_workspace_data_stays_context_sco
             assert (await connection.execute("SELECT tenant_id FROM memberships")).all() == [
                 (tenant_a,)
             ]
+    finally:
+        await worker_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_queue_claimers_get_distinct_due_jobs_in_order(engine: AsyncEngine) -> None:
+    tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_id, user_id, name="queue-order")
+    now = datetime.now(UTC)
+    expected: list[uuid.UUID] = []
+    async with tenant_transaction(engine, tenant_id) as connection:
+        for index, seconds_ago in enumerate((30, 20, 10)):
+            job_id = uuid.uuid4()
+            expected.append(job_id)
+            await connection.execute(
+                "INSERT INTO jobs (id, tenant_id, type, payload, request_id, run_after) "
+                "VALUES (:id, :tenant, 'test.order', '{}'::jsonb, :request, :run_after)",
+                {
+                    "id": job_id,
+                    "tenant": tenant_id,
+                    "request": f"order-{index}",
+                    "run_after": now - timedelta(seconds=seconds_ago),
+                },
+            )
+        future_id = uuid.uuid4()
+        await connection.execute(
+            "INSERT INTO jobs (id, tenant_id, type, payload, request_id, run_after) "
+            "VALUES (:id, :tenant, 'test.order', '{}'::jsonb, 'future', :run_after)",
+            {"id": future_id, "tenant": tenant_id, "run_after": now + timedelta(hours=1)},
+        )
+
+    worker_url = make_url(os.environ["DATABASE_URL"]).set(
+        username="rag_worker", password=os.environ["RAG_WORKER_PASSWORD"]
+    )
+    worker_engine = create_database_engine(
+        Settings(
+            environment="test",
+            database_url=SecretStr(worker_url.render_as_string(hide_password=False)),
+            database_pool_size=4,
+        )
+    )
+    assert worker_engine is not None
+    try:
+        claimed = await asyncio.gather(
+            *(claim_next(worker_engine, f"worker-{index}", now=now) for index in range(3))
+        )
+        jobs = [job for job in claimed if job is not None]
+        assert len(jobs) == 3
+        assert len({job.id for job in jobs}) == 3
+        assert [job.id for job in jobs] == expected
+        assert await claim_next(worker_engine, "worker-extra", now=now) is None
+    finally:
+        await worker_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_enqueue_rolls_back_deduplicates_and_reuses_completed_key(
+    engine: AsyncEngine,
+) -> None:
+    class Payload(BaseModel):
+        object_id: uuid.UUID
+
+    registry = JobRegistry()
+    registry.register("test.enqueue", JobDefinition(Payload, timeout_seconds=5))
+    tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_id, user_id, name="queue-enqueue")
+    payload = {"object_id": str(uuid.uuid4())}
+    stored_request_id = request_id_var.set("enqueue-request")
+    try:
+        with pytest.raises(RuntimeError, match="transaction rollback"):
+            async with tenant_transaction(engine, tenant_id) as connection:
+                rolled_back = await enqueue_job(
+                    connection,
+                    tenant_id,
+                    "test.enqueue",
+                    payload,
+                    dedupe_key="same-caller-key",
+                    registry=registry,
+                )
+                assert rolled_back.request_id == "enqueue-request"
+                raise RuntimeError("transaction rollback")
+
+        async with tenant_transaction(engine, tenant_id) as connection:
+            assert (
+                await connection.execute(
+                    "SELECT id FROM jobs WHERE tenant_id=:tenant", {"tenant": tenant_id}
+                )
+            ).all() == []
+            first = await enqueue_job(
+                connection,
+                tenant_id,
+                "test.enqueue",
+                payload,
+                dedupe_key="same-caller-key",
+                registry=registry,
+            )
+            duplicate = await enqueue_job(
+                connection,
+                tenant_id,
+                "test.enqueue",
+                payload,
+                dedupe_key="same-caller-key",
+                registry=registry,
+            )
+            assert first.id == duplicate.id
+            assert first.request_id == "enqueue-request"
+
+        worker_url = make_url(os.environ["DATABASE_URL"]).set(
+            username="rag_worker", password=os.environ["RAG_WORKER_PASSWORD"]
+        )
+        worker_engine = create_database_engine(
+            Settings(
+                environment="test",
+                database_url=SecretStr(worker_url.render_as_string(hide_password=False)),
+            )
+        )
+        assert worker_engine is not None
+        try:
+            claimed = await claim_next(worker_engine, "enqueue-worker")
+            assert claimed is not None and claimed.id == first.id
+            assert await complete(worker_engine, claimed, "enqueue-worker")
+        finally:
+            await worker_engine.dispose()
+
+        async with tenant_transaction(engine, tenant_id) as connection:
+            later = await enqueue_job(
+                connection,
+                tenant_id,
+                "test.enqueue",
+                payload,
+                dedupe_key="same-caller-key",
+                registry=registry,
+            )
+            assert later.id != first.id
+    finally:
+        request_id_var.reset(stored_request_id)
+
+
+@pytest.mark.asyncio
+async def test_expired_lease_recovery_fences_stale_attempt_updates(engine: AsyncEngine) -> None:
+    tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_id, user_id, name="queue-fencing")
+    async with tenant_transaction(engine, tenant_id) as connection:
+        result = await connection.execute(
+            "INSERT INTO jobs (tenant_id, type, payload, request_id) "
+            "VALUES (:tenant, 'test.fence', '{}'::jsonb, 'fence') RETURNING id",
+            {"tenant": tenant_id},
+        )
+        job_id = result.scalar_one()
+
+    worker_url = make_url(os.environ["DATABASE_URL"]).set(
+        username="rag_worker", password=os.environ["RAG_WORKER_PASSWORD"]
+    )
+    worker_engine = create_database_engine(
+        Settings(
+            environment="test",
+            database_url=SecretStr(worker_url.render_as_string(hide_password=False)),
+        )
+    )
+    assert worker_engine is not None
+    now = datetime.now(UTC)
+    try:
+        first = await claim_next(worker_engine, "first-worker", now=now)
+        assert first is not None and first.id == job_id and first.attempts == 1
+        async with system_transaction(worker_engine) as connection:
+            await connection.execute(
+                "UPDATE jobs SET lease_expires_at=:expired WHERE id=:id",
+                {"expired": now - timedelta(seconds=1), "id": job_id},
+            )
+        assert await recover_expired_leases(worker_engine, now=now) == 1
+        second = await claim_next(worker_engine, "second-worker", now=now)
+        assert second is not None and second.attempts == 2
+        assert not await heartbeat(worker_engine, first, "first-worker", now=now)
+        assert not await complete(worker_engine, first, "first-worker", now=now)
+        assert not await schedule_retry(worker_engine, first, "first-worker", "timeout", now=now)
+        # A permanent finalizer is also fenced by the attempt and owner fields.
+        assert not await fail_permanent(
+            worker_engine, first, "first-worker", "permanent_error", now=now
+        )
+    finally:
+        await worker_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_worker_purge_removes_expired_guest_and_preserves_live_identity_and_tenant(
+    engine: AsyncEngine,
+    test_database_url: str,
+) -> None:
+    now = datetime.now(UTC)
+    expired_user, live_user = uuid.uuid4(), uuid.uuid4()
+    expired_tenant, live_tenant = uuid.uuid4(), uuid.uuid4()
+    async with system_transaction(engine) as connection:
+        await connection.execute(
+            "INSERT INTO users (id, kind, created_at, expires_at) "
+            "VALUES (:id, 'guest', :created, :expires), (:live, 'registered', :created, NULL)",
+            {
+                "id": expired_user,
+                "live": live_user,
+                "created": now - timedelta(days=2),
+                "expires": now - timedelta(seconds=1),
+            },
+        )
+        await connection.execute(
+            "INSERT INTO sessions (user_id, token_hash, csrf_token, created_at, last_seen_at, "
+            "expires_at) "
+            "VALUES (:expired, :expired_hash, 'expired-csrf', :created, :created, :expired_at), "
+            "(:live, :live_hash, 'live-csrf', :created, :created, :live_at)",
+            {
+                "expired": expired_user,
+                "live": live_user,
+                "expired_hash": hashlib.sha256(b"expired-session").digest(),
+                "live_hash": hashlib.sha256(b"live-session").digest(),
+                "created": now - timedelta(days=2),
+                "expired_at": now - timedelta(seconds=1),
+                "live_at": now + timedelta(days=1),
+            },
+        )
+    for tenant_id, user_id, kind, expiry in (
+        (expired_tenant, expired_user, "guest", now - timedelta(seconds=1)),
+        (live_tenant, live_user, "personal", None),
+    ):
+        async with tenant_transaction(engine, tenant_id, user_id) as connection:
+            await connection.execute(
+                "INSERT INTO workspaces (id, kind, name, created_at, expires_at) "
+                "VALUES (:tenant, :kind, 'purge-test', :created, :expires)",
+                {
+                    "tenant": tenant_id,
+                    "kind": kind,
+                    "created": now - timedelta(days=2),
+                    "expires": expiry,
+                },
+            )
+            await connection.execute(
+                "INSERT INTO memberships (tenant_id, user_id, role) "
+                "VALUES (:tenant, :user, 'owner')",
+                {"tenant": tenant_id, "user": user_id},
+            )
+
+    worker_url = make_url(test_database_url).set(
+        username="rag_worker", password=os.environ["RAG_WORKER_PASSWORD"]
+    )
+    worker_engine = create_database_engine(
+        Settings(
+            environment="test",
+            database_url=SecretStr(worker_url.render_as_string(hide_password=False)),
+        )
+    )
+    assert worker_engine is not None
+    try:
+        assert await purge_expired(worker_engine, now=now) == 1
+        async with system_transaction(engine) as connection:
+            assert (
+                await connection.execute(
+                    "SELECT id FROM users WHERE id=:expired", {"expired": expired_user}
+                )
+            ).all() == []
+            assert (
+                await connection.execute("SELECT id FROM users WHERE id=:live", {"live": live_user})
+            ).all() == [(live_user,)]
+            assert (
+                await connection.execute(
+                    "SELECT expires_at FROM sessions WHERE user_id=:live", {"live": live_user}
+                )
+            ).all() == [(now + timedelta(days=1),)]
+        async with tenant_transaction(engine, live_tenant, live_user) as connection:
+            assert (await connection.execute("SELECT id FROM workspaces")).all() == [(live_tenant,)]
     finally:
         await worker_engine.dispose()
 
