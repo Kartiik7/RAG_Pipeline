@@ -6,6 +6,7 @@
 - Python 3.12
 - `uv` 0.13.0
 - Docker with Docker Compose v2 for PostgreSQL, Qdrant, and image checks
+- Node.js 26.15.1 for frontend development (see [Frontend guide](frontend.md))
 
 The dependency lock excludes package releases uploaded after 8 December 2026 so that newly released dependencies are not selected before they have aged for 14 days. Qdrant 1.20.4 is pinned because it is an explicit Phase 1 choice.
 
@@ -52,6 +53,8 @@ Keep `DATABASE_ADMIN_URL` out of the API process. The owner connection is for ro
 ## Authentication (Phase 3)
 
 See [Authentication and sessions](authentication.md) for OAuth setup, callback URLs, cookie and CSRF behaviour, guest limits and the manual browser checklist. Never put provider credentials in chat or commit them.
+
+Frontend development uses `http://localhost:5173`. Set `PUBLIC_BASE_URL=http://localhost:5173`, configure provider callbacks at `http://localhost:5173/api/auth/<provider>/callback`, and restart the API. Vite proxies `/api` while preserving the browser origin.
 
 ## Backend setup and checks
 

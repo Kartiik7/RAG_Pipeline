@@ -14,6 +14,43 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  frontend:
+    name: Frontend quality
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version-file: frontend/.nvmrc
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci --ignore-scripts
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Informational runtime dependency audit
+        shell: bash
+        run: |
+          set +e
+          npm audit --omit=dev > audit-output.txt 2>&1
+          result=$?
+          {
+            echo '### npm audit --omit=dev (informational)'
+            echo '```text'
+            cat audit-output.txt
+            echo '```'
+            echo "Exit code: $result (reported only; does not fail CI)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
   db-tests:
     name: PostgreSQL tenancy tests
     runs-on: ubuntu-latest
