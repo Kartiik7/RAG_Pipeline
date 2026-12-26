@@ -30,6 +30,7 @@ from rag_platform.db.engine import create_database_engine
 from rag_platform.db.guards import (
     IDENTITY_EXCEPTION_TABLES,
     TENANT_ROOT_TABLES,
+    cross_tenant_policy_tables,
     tenant_table_violations,
     unclassified_unscoped_tables,
 )
@@ -1012,12 +1013,85 @@ async def test_role_privileges_and_tenant_table_guard(engine: AsyncEngine) -> No
             )
         )
         assert owned_objects == 0
-        assert not await connection.scalar(
+        assert await connection.scalar(
             text("SELECT has_table_privilege('rag_worker', 'workspaces', 'SELECT')")
         )
+        assert await connection.scalar(
+            text("SELECT has_table_privilege('rag_worker', 'memberships', 'SELECT')")
+        )
+        assert await connection.scalar(
+            text("SELECT has_column_privilege('rag_worker', 'jobs', 'status', 'UPDATE')")
+        )
+        for column in ("tenant_id", "type", "payload", "dedupe_key"):
+            assert not await connection.scalar(
+                text("SELECT has_column_privilege('rag_worker', 'jobs', :column, 'UPDATE')"),
+                {"column": column},
+            )
         assert not await connection.scalar(
             text("SELECT has_table_privilege(current_user, 'identities', 'DELETE')")
         )
+        worker_policies = await connection.execute(
+            text(
+                """SELECT tablename, qual, with_check FROM pg_policies
+                   WHERE schemaname='public' AND 'rag_worker'=ANY(roles)"""
+            )
+        )
+        assert cross_tenant_policy_tables([tuple(row) for row in worker_policies.all()]) == {"jobs"}
+
+
+@pytest.mark.asyncio
+async def test_worker_jobs_are_cross_tenant_but_workspace_data_stays_context_scoped(
+    engine: AsyncEngine,
+    test_database_url: str,
+) -> None:
+    worker_url = make_url(test_database_url).set(
+        username="rag_worker",
+        password=os.environ["RAG_WORKER_PASSWORD"],
+    )
+    worker_engine = create_database_engine(
+        Settings(
+            environment="test",
+            database_url=SecretStr(worker_url.render_as_string(hide_password=False)),
+        )
+    )
+    assert worker_engine is not None
+
+    user_a, user_b = uuid.uuid4(), uuid.uuid4()
+    tenant_a, tenant_b = uuid.uuid4(), uuid.uuid4()
+    async with system_transaction(engine) as connection:
+        await connection.execute(
+            "INSERT INTO users (id, kind) VALUES (:a, 'registered'), (:b, 'registered')",
+            {"a": user_a, "b": user_b},
+        )
+    for tenant_id, user_id in ((tenant_a, user_a), (tenant_b, user_b)):
+        async with tenant_transaction(engine, tenant_id, user_id) as connection:
+            await connection.execute(
+                "INSERT INTO workspaces (id, kind, name) VALUES (:id, 'personal', 'test')",
+                {"id": tenant_id},
+            )
+            await connection.execute(
+                "INSERT INTO memberships (id, tenant_id, user_id, role) "
+                "VALUES (:id, :tenant, :user, 'owner')",
+                {"id": uuid.uuid4(), "tenant": tenant_id, "user": user_id},
+            )
+            await connection.execute(
+                "INSERT INTO jobs (tenant_id, type, payload, request_id) "
+                "VALUES (:tenant, 'test.succeed', '{}'::jsonb, 'worker-rls-test')",
+                {"tenant": tenant_id},
+            )
+
+    try:
+        async with system_transaction(worker_engine) as connection:
+            assert (await connection.execute("SELECT id FROM workspaces")).all() == []
+            assert (await connection.execute("SELECT id FROM memberships")).all() == []
+            assert len((await connection.execute("SELECT id FROM jobs")).all()) == 2
+        async with tenant_transaction(worker_engine, tenant_a, user_a) as connection:
+            assert (await connection.execute("SELECT id FROM workspaces")).all() == [(tenant_a,)]
+            assert (await connection.execute("SELECT tenant_id FROM memberships")).all() == [
+                (tenant_a,)
+            ]
+    finally:
+        await worker_engine.dispose()
 
 
 def test_tenant_table_guard_meta_test_detects_unprotected_table() -> None:

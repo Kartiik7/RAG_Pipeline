@@ -10,6 +10,7 @@ from rag_platform.core.request_context import JsonLogFormatter
 from rag_platform.db.guards import (
     IDENTITY_EXCEPTION_TABLES,
     TENANT_ROOT_TABLES,
+    cross_tenant_policy_tables,
     unclassified_unscoped_tables,
 )
 from rag_platform.db.transactions import _check_rls_role, tenant_transaction
@@ -58,6 +59,14 @@ def test_unscoped_guard_requires_an_explicit_identity_or_tenant_root_classificat
     assert unclassified_unscoped_tables([*IDENTITY_EXCEPTION_TABLES, "future_table"]) == [
         "future_table"
     ]
+
+
+def test_cross_tenant_worker_policy_guard_meta_test_detects_another_table() -> None:
+    assert cross_tenant_policy_tables([("jobs", "true", "true")]) == {"jobs"}
+    assert cross_tenant_policy_tables([("jobs", "true", "true"), ("workspaces", "true", None)]) == {
+        "jobs",
+        "workspaces",
+    }
 
 
 class _RoleResult:
