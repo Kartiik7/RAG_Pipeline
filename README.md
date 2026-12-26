@@ -53,6 +53,7 @@ docker compose down
 ```
 
 PostgreSQL and Qdrant are bound to loopback only. The `api` service is under the `app` profile and does not start with the default stack.
+The same profile includes the separate durable-job worker; its wake listener is private to the Compose network.
 
 To delete the local named volumes and rebuild the data stack from scratch:
 

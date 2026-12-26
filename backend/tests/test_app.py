@@ -65,7 +65,10 @@ def test_production_database_requires_secure_sslmode() -> None:
         )
 
 
-def test_auth_settings_validate_provider_and_public_origin() -> None:
+def test_auth_settings_validate_provider_and_public_origin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
     settings = Settings(environment="test")
     assert settings.public_base_url == "http://localhost:8000"
     assert settings.enabled_providers == ()

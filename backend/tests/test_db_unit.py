@@ -10,6 +10,7 @@ from rag_platform.core.request_context import JsonLogFormatter
 from rag_platform.db.guards import (
     IDENTITY_EXCEPTION_TABLES,
     TENANT_ROOT_TABLES,
+    cross_tenant_policy_tables,
     unclassified_unscoped_tables,
 )
 from rag_platform.db.transactions import _check_rls_role, tenant_transaction
@@ -18,7 +19,7 @@ pytestmark = pytest.mark.unit
 
 
 def test_database_failure_log_contains_only_exception_classes_and_loop_hint(
-    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     class FakeDriverError(Exception):
         pass
@@ -33,15 +34,24 @@ def test_database_failure_log_contains_only_exception_classes_and_loop_hint(
         False,
     )
 
-    with caplog.at_level(logging.WARNING, logger=database_logger.name):
-        log_database_failure(error)
+    captured: list[tuple[str, dict[str, str | None]]] = []
 
-    assert len(caplog.records) == 1
-    record = caplog.records[0]
-    assert record.levelno == logging.WARNING
-    assert record.__dict__["exception_class"] == "DBAPIError"
-    assert record.__dict__["driver_exception_class"] == "FakeDriverError"
-    assert record.__dict__["hint"] == "windows_event_loop"
+    def capture(message: str, *, extra: dict[str, str | None]) -> None:
+        captured.append((message, extra))
+
+    monkeypatch.setattr(database_logger, "warning", capture)
+    log_database_failure(error)
+
+    assert len(captured) == 1
+    message, extra = captured[0]
+    assert extra["exception_class"] == "DBAPIError"
+    assert extra["driver_exception_class"] == "FakeDriverError"
+    assert extra["hint"] == "windows_event_loop"
+    record = logging.LogRecord(
+        database_logger.name, logging.WARNING, __file__, 1, message, (), None
+    )
+    for key, value in extra.items():
+        setattr(record, key, value)
     logged_line = JsonLogFormatter().format(record)
     assert '"exception_class":"DBAPIError"' in logged_line
     assert '"driver_exception_class":"FakeDriverError"' in logged_line
@@ -58,6 +68,14 @@ def test_unscoped_guard_requires_an_explicit_identity_or_tenant_root_classificat
     assert unclassified_unscoped_tables([*IDENTITY_EXCEPTION_TABLES, "future_table"]) == [
         "future_table"
     ]
+
+
+def test_cross_tenant_worker_policy_guard_meta_test_detects_another_table() -> None:
+    assert cross_tenant_policy_tables([("jobs", "true", "true")]) == {"jobs"}
+    assert cross_tenant_policy_tables([("jobs", "true", "true"), ("workspaces", "true", None)]) == {
+        "jobs",
+        "workspaces",
+    }
 
 
 class _RoleResult:

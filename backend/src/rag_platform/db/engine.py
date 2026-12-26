@@ -1,6 +1,6 @@
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
-from rag_platform.core.config import Settings
+from rag_platform.core.config import Settings, WorkerSettings
 
 
 def create_database_engine(settings: Settings) -> AsyncEngine | None:
@@ -18,4 +18,19 @@ def create_database_engine(settings: Settings) -> AsyncEngine | None:
             "connect_timeout": settings.database_connect_timeout_seconds,
             "prepare_threshold": None,
         },
+    )
+
+
+def create_worker_engine(settings: WorkerSettings) -> AsyncEngine:
+    if settings.worker_database_url is None:
+        raise ValueError("WORKER_DATABASE_URL is required.")
+    return create_async_engine(
+        settings.worker_database_url.get_secret_value(),
+        echo=False,
+        hide_parameters=True,
+        pool_pre_ping=True,
+        pool_size=2,
+        max_overflow=0,
+        pool_timeout=10,
+        connect_args={"connect_timeout": 10, "prepare_threshold": None},
     )

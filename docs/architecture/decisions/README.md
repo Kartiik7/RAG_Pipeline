@@ -21,3 +21,4 @@ Do not rewrite an accepted decision: add a new record that supersedes it. Provis
 | [0015](0015-database-access-toolchain.md) | Database access toolchain | Accepted |
 | [0016](0016-authentication-and-session-design.md) | Authentication and session design | Accepted |
 | [0017](0017-frontend-stack.md) | Frontend stack | Accepted |
+| [0018](0018-job-queue-and-worker-design.md) | Job queue and worker design | Accepted |

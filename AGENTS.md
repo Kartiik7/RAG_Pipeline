@@ -16,5 +16,8 @@
 - Never log query strings, headers, cookies, or request/response bodies.
 - Never commit secrets; use placeholders in `.env.example`.
 - Do not push commits or open pull requests.
+- Background jobs must be created in the caller's tenant transaction. Keep payloads identifier-only, bounded, and free of secrets or personal data; never add production handlers before their phase.
+- The `rag_worker` role may cross tenants only on `jobs`, and only through the explicit worker policies and scheduling-column grants. Preserve the exact-set database guard and tenant/user context on all other data.
+- Workers must use leases, heartbeat, and attempt/owner fencing; stay idle without database polling; and wake only through the private coalesced signal or scheduled sweep.
 - Frontend code must keep session, CSRF and personal data in memory only; never use browser storage or render server strings as HTML.
 - Keep frontend requests same-origin and do not add third-party runtime origins, scripts, fonts, analytics, or packages outside the active phase's approved list.

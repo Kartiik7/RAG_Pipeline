@@ -1,0 +1,47 @@
+import asyncio
+import logging
+import sys
+
+from pydantic import ValidationError
+
+from rag_platform.core.config import WorkerSettings
+from rag_platform.core.request_context import configure_logging
+from rag_platform.db.engine import create_worker_engine
+from rag_platform.worker.runtime import WorkerRuntime
+
+logger = logging.getLogger("rag_platform.worker")
+
+
+def _event_loop_factory() -> asyncio.AbstractEventLoop:
+    if sys.platform == "win32":
+        return asyncio.SelectorEventLoop()
+    return asyncio.new_event_loop()
+
+
+async def run_worker(settings: WorkerSettings) -> None:
+    engine = create_worker_engine(settings)
+    worker = WorkerRuntime(settings, engine)
+    await worker.run()
+
+
+def main() -> int:
+    try:
+        settings = WorkerSettings()
+    except ValidationError:
+        configure_logging("INFO")
+        logger.error("worker_configuration_invalid")
+        return 2
+
+    configure_logging(settings.log_level)
+    try:
+        asyncio.run(run_worker(settings), loop_factory=_event_loop_factory)
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:
+        logger.error("worker_stopped", extra={"exception_class": type(exc).__name__})
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
