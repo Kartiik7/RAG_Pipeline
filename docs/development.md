@@ -69,7 +69,7 @@ uv run pytest
 Run the API from `backend`:
 
 ```powershell
-uv run uvicorn --factory --app-dir src rag_platform.main:create_default_app --host 127.0.0.1 --port 8000 --no-access-log
+uv run uvicorn --factory --app-dir src rag_platform.main:create_default_app --host 127.0.0.1 --port 8000 --no-access-log --loop asyncio:SelectorEventLoop
 ```
 
 The database-free liveness route is `GET /api/livez`. Interactive docs are available at `/api/docs` in local and test environments and disabled in production.
@@ -113,4 +113,5 @@ The Dockerfile uses a pinned Python 3.12 base image, installs only production de
 - **Docker CLI is not available:** Docker was not installed or on `PATH` in the environment where this guide was prepared. Install Docker Desktop with Compose v2, restart the terminal, then verify `docker --version` and `docker compose version`.
 - **Compose reports a missing variable:** confirm `.env` exists at the repository root and replace each `CHANGE_ME` placeholder with a random local value.
 - **Local liveness endpoint is unavailable:** confirm the API process is running and use `http://127.0.0.1:8000/api/livez`.
+- **readyz says postgres down, guest and session return 503, no log lines:** on Windows, Uvicorn 0.56.0 defaults to `ProactorEventLoop` unless reload is enabled, and psycopg's async connection requires a selector loop. Start the API with `--loop asyncio:SelectorEventLoop`; the API also logs this loop mismatch at startup when a database engine is configured.
 - **Dependency lock reports a mismatch:** do not edit `uv.lock` manually. From `backend`, run `uv lock` only after reviewing the dependency-age policy, then run `uv sync --locked`.

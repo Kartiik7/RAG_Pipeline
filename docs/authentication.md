@@ -40,7 +40,7 @@ For a different browser origin, set `PUBLIC_BASE_URL` and register the same orig
 ## Browser verification checklist (manual; not run here)
 
 1. Start PostgreSQL and apply migrations with the local owner URL: `uv run --project backend alembic upgrade head`.
-2. Start the API from `backend`: `uv run uvicorn --factory --app-dir src rag_platform.main:create_default_app --host 127.0.0.1 --port 8000 --no-access-log`.
+2. Start the API from `backend`: `uv run uvicorn --factory --app-dir src rag_platform.main:create_default_app --host 127.0.0.1 --port 8000 --no-access-log --loop asyncio:SelectorEventLoop`.
 3. Open `http://localhost:8000/api/auth/session`; expect `authenticated: false`, enabled provider names and `guest_enabled: true`.
 4. Open `http://localhost:8000/api/auth/google/login` or `/api/auth/github/login`, complete provider consent, and expect to return to `/` with a session cookie.
 5. Open `/api/auth/session`; verify authenticated user/workspace metadata, a CSRF token, and an expiry. The cookie value must not appear in JSON.
