@@ -59,6 +59,8 @@ async def engine(test_database_url: str) -> AsyncIterator[AsyncEngine]:
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows event-loop compatibility check")
 def test_async_psycopg_requires_selector_event_loop_on_windows(test_database_url: str) -> None:
     settings = Settings(environment="test", database_url=SecretStr(test_database_url))
+    proactor_loop_name = "ProactorEventLoop"
+    proactor_event_loop = getattr(asyncio, proactor_loop_name)
 
     async def query() -> int | None:
         database_engine = create_database_engine(settings)
@@ -70,7 +72,7 @@ def test_async_psycopg_requires_selector_event_loop_on_windows(test_database_url
             await database_engine.dispose()
 
     with pytest.raises(psycopg.InterfaceError):
-        asyncio.run(query(), loop_factory=asyncio.ProactorEventLoop)
+        asyncio.run(query(), loop_factory=proactor_event_loop)
     assert asyncio.run(query(), loop_factory=asyncio.SelectorEventLoop) == 1
 
 
