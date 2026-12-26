@@ -41,6 +41,7 @@ class Settings(BaseSettings):
     api_rate_limit_per_minute: int = 300
     session_rate_limit_per_minute: int = 120
     trusted_proxy_cidrs: str = ""
+    worker_wake_address: str | None = None
 
     @field_validator(
         "database_pool_size",
@@ -148,3 +149,49 @@ class Settings(BaseSettings):
     @property
     def api_docs_enabled(self) -> bool:
         return self.environment != "production"
+
+
+class WorkerSettings(BaseSettings):
+    model_config = SettingsConfigDict(case_sensitive=False, extra="ignore")
+
+    environment: Environment = "local"
+    log_level: LogLevel = "INFO"
+    worker_database_url: SecretStr | None = None
+    worker_wake_host: str = "127.0.0.1"
+    worker_wake_port: int = 8765
+    worker_lease_seconds: int = 120
+    worker_heartbeat_seconds: int = 30
+    worker_sweep_seconds: int = 3600
+    worker_maintenance_seconds: int = 3600
+
+    @field_validator(
+        "worker_wake_port",
+        "worker_lease_seconds",
+        "worker_heartbeat_seconds",
+        "worker_sweep_seconds",
+        "worker_maintenance_seconds",
+    )
+    @classmethod
+    def positive_worker_setting(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("Worker settings must be positive.")
+        return value
+
+    @model_validator(mode="after")
+    def validate_worker_settings(self) -> "WorkerSettings":
+        if self.worker_wake_port > 65535:
+            raise ValueError("WORKER_WAKE_PORT must be between 1 and 65535.")
+        if self.worker_heartbeat_seconds >= self.worker_lease_seconds:
+            raise ValueError("Worker heartbeat interval must be shorter than its lease.")
+        if self.worker_database_url is None:
+            raise ValueError("WORKER_DATABASE_URL is required.")
+        url = make_url(self.worker_database_url.get_secret_value())
+        if url.drivername != "postgresql+psycopg":
+            raise ValueError("WORKER_DATABASE_URL must use postgresql+psycopg.")
+        if self.environment not in ("local", "test"):
+            sslmode = url.query.get("sslmode")
+            if isinstance(sslmode, tuple):
+                sslmode = sslmode[0]
+            if sslmode not in {"require", "verify-ca", "verify-full"}:
+                raise ValueError("WORKER_DATABASE_URL requires a secure sslmode.")
+        return self
