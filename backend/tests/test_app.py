@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel, Field, SecretStr, ValidationError
 from starlette.types import Message, Scope
 
+import rag_platform.main as main_module
 from rag_platform.core.config import Environment, Settings
 from rag_platform.core.request_context import RequestContextMiddleware
 from rag_platform.main import create_app
@@ -123,6 +124,36 @@ async def test_readiness_without_database_is_generic_and_liveness_stays_availabl
     assert ready.status_code == 503
     assert ready.json() == {"status": "unavailable", "checks": {"postgres": "down"}}
     assert live.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_startup_logs_windows_event_loop_fix_when_database_is_configured(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(
+        main_module,
+        "_running_loop_class_name",
+        lambda: "ProactorEventLoop",
+    )
+    app = create_app(
+        Settings(
+            environment="test",
+            database_url=SecretStr("postgresql+psycopg://user:pass@localhost/app"),
+        )
+    )
+
+    async with app.router.lifespan_context(app):
+        pass
+
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line]
+    errors = [
+        record
+        for record in records
+        if record["logger"] == "rag_platform.database" and record["level"] == "ERROR"
+    ]
+    assert len(errors) == 1
+    assert "--loop asyncio:SelectorEventLoop" in errors[0]["message"]
 
 
 @pytest.mark.asyncio
