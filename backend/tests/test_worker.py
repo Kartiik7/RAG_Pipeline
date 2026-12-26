@@ -25,6 +25,13 @@ from rag_platform.worker.runtime import WorkerRuntime, _check_event_loop
 pytestmark = pytest.mark.unit
 
 
+def _formatted_log(message: str, *, level: int, extra: dict[str, Any] | None = None) -> str:
+    record = logging.LogRecord("rag_platform.worker", level, __file__, 1, message, (), None)
+    for key, value in (extra or {}).items():
+        setattr(record, key, value)
+    return JsonLogFormatter().format(record)
+
+
 def _settings(**values: Any) -> WorkerSettings:
     return WorkerSettings(
         worker_database_url=SecretStr(
@@ -70,12 +77,32 @@ def test_worker_event_loop_factory_uses_selector_on_windows(
     assert isinstance(entrypoint._event_loop_factory(), asyncio.SelectorEventLoop)
 
 
-def test_proactor_guard_logs_fix_and_refuses_worker_start(caplog: pytest.LogCaptureFixture) -> None:
-    with caplog.at_level(logging.ERROR, logger="rag_platform.worker"):
-        with pytest.raises(RuntimeError, match="Windows event loop"):
-            _check_event_loop(cast(AsyncEngine, object()), "ProactorEventLoop")
-    assert len(caplog.records) == 1
-    assert "SelectorEventLoop" in caplog.records[0].getMessage()
+def test_proactor_guard_logs_fix_and_refuses_worker_start(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lines: list[str] = []
+    monkeypatch.setattr(runtime.logger, "error", lambda message, **kwargs: lines.append(message))
+    with pytest.raises(RuntimeError, match="Windows event loop"):
+        _check_event_loop(cast(AsyncEngine, object()), "ProactorEventLoop")
+    assert len(lines) == 1
+    assert "SelectorEventLoop" in lines[0]
+
+
+def test_worker_configuration_error_log_contains_no_url_or_password(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag_platform.worker import __main__ as entrypoint
+
+    fake_url = "postgresql+invalid://rag_worker:closing-secret@db.invalid/rag"
+    lines: list[str] = []
+    monkeypatch.setenv("WORKER_DATABASE_URL", fake_url)
+    monkeypatch.setattr(entrypoint, "configure_logging", lambda level: None)
+    monkeypatch.setattr(entrypoint.logger, "error", lambda message, **kwargs: lines.append(message))
+    assert entrypoint.main() == 2
+    logged = "\n".join(lines)
+    assert "worker_configuration_invalid" in logged
+    assert fake_url not in logged
+    assert "closing-secret" not in logged
 
 
 @pytest.mark.asyncio
@@ -133,7 +160,6 @@ async def test_second_shutdown_signal_forces_exit(monkeypatch: pytest.MonkeyPatc
 @pytest.mark.asyncio
 async def test_worker_logs_do_not_include_payload_or_exception_message(
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def handler(context: Any, payload: Any) -> None:
         del context, payload
@@ -154,9 +180,16 @@ async def test_worker_logs_do_not_include_payload_or_exception_message(
 
     monkeypatch.setattr(runtime, "schedule_retry", retry)
     worker = WorkerRuntime(_settings(), cast(AsyncEngine, object()), registry=registry)
-    with caplog.at_level(logging.INFO, logger="rag_platform.worker"):
-        await worker.execute(_job())
-    lines = "\n".join(JsonLogFormatter().format(record) for record in caplog.records)
+    captured: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        runtime.logger,
+        "warning",
+        lambda message, **kwargs: captured.append((message, kwargs.get("extra", {}))),
+    )
+    await worker.execute(_job())
+    lines = "\n".join(
+        _formatted_log(message, level=logging.WARNING, extra=extra) for message, extra in captured
+    )
     assert '"exception_class":"RuntimeError"' in lines
     for private in ("private-payload", "private-password", "SELECT secret", "postgresql://"):
         assert private not in lines
@@ -232,7 +265,6 @@ async def test_worker_timeout_schedules_fixed_timeout_code(
 @pytest.mark.asyncio
 async def test_purge_failure_does_not_stop_worker_and_logs_no_message(
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
     async def failed_purge(*args: Any, **kwargs: Any) -> int:
         del args, kwargs
@@ -240,9 +272,16 @@ async def test_purge_failure_does_not_stop_worker_and_logs_no_message(
 
     monkeypatch.setattr(runtime, "purge_expired", failed_purge)
     worker = WorkerRuntime(_settings(), cast(AsyncEngine, object()))
-    with caplog.at_level(logging.WARNING, logger="rag_platform.worker"):
-        await worker.maintain()
-    line = JsonLogFormatter().format(caplog.records[0])
+    captured: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        runtime.logger,
+        "warning",
+        lambda message, **kwargs: captured.append((message, kwargs.get("extra", {}))),
+    )
+    await worker.maintain()
+    assert captured
+    message, extra = captured[0]
+    line = _formatted_log(message, level=logging.WARNING, extra=extra)
     assert '"exception_class":"RuntimeError"' in line
     for private in ("private-password", "postgresql://", "SELECT private-payload"):
         assert private not in line

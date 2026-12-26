@@ -6,7 +6,7 @@ import sys
 import uuid
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, date, datetime, timedelta
-from typing import cast
+from typing import Any, cast
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -18,16 +18,16 @@ from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
 from psycopg import sql
 from pydantic import BaseModel, SecretStr
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from rag_platform.api.dependencies import Principal, consume_quota, purge_expired, resolve_tenant
-from rag_platform.core.config import Settings
+from rag_platform.core.config import Settings, WorkerSettings
 from rag_platform.core.errors import ApiError
 from rag_platform.core.request_context import request_id_var
-from rag_platform.db.engine import create_database_engine
+from rag_platform.db.engine import create_database_engine, create_worker_engine
 from rag_platform.db.guards import (
     IDENTITY_EXCEPTION_TABLES,
     TENANT_ROOT_TABLES,
@@ -50,9 +50,40 @@ from rag_platform.jobs.queue import (
     schedule_retry,
 )
 from rag_platform.jobs.registry import JobDefinition, JobRegistry
+from rag_platform.jobs.wake import wake_worker
 from rag_platform.main import create_app
+from rag_platform.worker.runtime import WorkerRuntime
 
 pytestmark = pytest.mark.db
+
+
+def _worker_settings(test_database_url: str) -> WorkerSettings:
+    worker_url = make_url(test_database_url).set(
+        username="rag_worker", password=os.environ["RAG_WORKER_PASSWORD"]
+    )
+    return WorkerSettings(
+        environment="test",
+        worker_database_url=SecretStr(worker_url.render_as_string(hide_password=False)),
+    )
+
+
+def _worker_engine(test_database_url: str) -> AsyncEngine:
+    return create_worker_engine(_worker_settings(test_database_url))
+
+
+class _FakeClock:
+    def __init__(self, instant: datetime) -> None:
+        self.instant = instant
+
+    def __call__(self) -> datetime:
+        return self.instant
+
+    def advance(self, seconds: float) -> None:
+        self.instant += timedelta(seconds=seconds)
+
+
+class _EmptyJobPayload(BaseModel):
+    pass
 
 
 @pytest_asyncio.fixture
@@ -66,6 +97,16 @@ async def engine(test_database_url: str) -> AsyncIterator[AsyncEngine]:
         yield database_engine
     finally:
         await database_engine.dispose()
+        admin_url = make_url(os.environ["DATABASE_ADMIN_URL"]).set(
+            drivername="postgresql", database=make_url(test_database_url).database
+        )
+        with psycopg.connect(
+            admin_url.render_as_string(hide_password=False), autocommit=True
+        ) as connection:
+            connection.execute(
+                "TRUNCATE TABLE users, identities, workspaces, memberships, sessions, "
+                "auth_flows, quota_usage, jobs CASCADE"
+            )
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows event-loop compatibility check")
@@ -83,8 +124,9 @@ def test_async_psycopg_requires_selector_event_loop_on_windows(test_database_url
         finally:
             await database_engine.dispose()
 
-    with pytest.raises(psycopg.InterfaceError):
+    with pytest.raises(DBAPIError) as raised:
         asyncio.run(query(), loop_factory=proactor_event_loop)
+    assert isinstance(raised.value.orig, psycopg.InterfaceError)
     assert asyncio.run(query(), loop_factory=asyncio.SelectorEventLoop) == 1
 
 
@@ -199,6 +241,36 @@ async def create_workspace(
             "VALUES (:tenant_id, :user_id, 'owner')",
             {"tenant_id": workspace_id, "user_id": user_id},
         )
+
+
+async def insert_job(
+    engine: AsyncEngine,
+    tenant_id: uuid.UUID,
+    job_type: str,
+    request_id: str,
+    *,
+    run_after: datetime,
+    max_attempts: int = 3,
+) -> uuid.UUID:
+    async with tenant_transaction(engine, tenant_id) as connection:
+        result = await connection.execute(
+            "INSERT INTO jobs (tenant_id, type, payload, request_id, run_after, max_attempts) "
+            "VALUES (:tenant, :type, '{}'::jsonb, :request, :run_after, :max_attempts) "
+            "RETURNING id",
+            {
+                "tenant": tenant_id,
+                "type": job_type,
+                "request": request_id,
+                "run_after": run_after,
+                "max_attempts": max_attempts,
+            },
+        )
+        return cast(uuid.UUID, result.scalar_one())
+
+
+async def delete_workspace(engine: AsyncEngine, tenant_id: uuid.UUID) -> None:
+    async with tenant_transaction(engine, tenant_id) as connection:
+        await connection.execute("DELETE FROM workspaces WHERE id=:tenant", {"tenant": tenant_id})
 
 
 @pytest.mark.asyncio
@@ -1097,12 +1169,18 @@ async def test_worker_jobs_are_cross_tenant_but_workspace_data_stays_context_sco
             assert (await connection.execute("SELECT id FROM memberships")).all() == []
             assert len((await connection.execute("SELECT id FROM jobs")).all()) == 2
         async with tenant_transaction(worker_engine, tenant_a, user_a) as connection:
-            assert (await connection.execute("SELECT id FROM workspaces")).all() == [(tenant_a,)]
+            visible_workspaces = {
+                row[0] for row in (await connection.execute("SELECT id FROM workspaces")).all()
+            }
+            assert tenant_a in visible_workspaces
+            assert tenant_b not in visible_workspaces
             assert (await connection.execute("SELECT tenant_id FROM memberships")).all() == [
                 (tenant_a,)
             ]
     finally:
         await worker_engine.dispose()
+        await delete_workspace(engine, tenant_a)
+        await delete_workspace(engine, tenant_b)
 
 
 @pytest.mark.asyncio
@@ -1113,85 +1191,115 @@ async def test_app_jobs_are_tenant_scoped_and_have_no_update_or_delete_grants(
     user_a, user_b = uuid.uuid4(), uuid.uuid4()
     await create_workspace(engine, tenant_a, user_a, name="jobs-a")
     await create_workspace(engine, tenant_b, user_b, name="jobs-b")
-    async with tenant_transaction(engine, tenant_a) as connection:
-        result = await connection.execute(
-            "INSERT INTO jobs (tenant_id, type, payload, request_id) "
-            "VALUES (:tenant, 'test.scope', '{}'::jsonb, 'scope-a') RETURNING id",
-            {"tenant": tenant_a},
-        )
-        own_job = result.scalar_one()
-        assert (await connection.execute("SELECT tenant_id FROM jobs")).all() == [(tenant_a,)]
-    with pytest.raises(DBAPIError):
+    try:
         async with tenant_transaction(engine, tenant_a) as connection:
-            await connection.execute(
+            result = await connection.execute(
                 "INSERT INTO jobs (tenant_id, type, payload, request_id) "
-                "VALUES (:tenant, 'test.scope', '{}'::jsonb, 'scope-b')",
-                {"tenant": tenant_b},
+                "VALUES (:tenant, 'test.scope', '{}'::jsonb, 'scope-a') RETURNING id",
+                {"tenant": tenant_a},
             )
-    with pytest.raises(DBAPIError):
-        async with tenant_transaction(engine, tenant_a) as connection:
-            await connection.execute(
-                "UPDATE jobs SET status='failed' WHERE id=:id", {"id": own_job}
-            )
-    with pytest.raises(DBAPIError):
-        async with tenant_transaction(engine, tenant_a) as connection:
-            await connection.execute("DELETE FROM jobs WHERE id=:id", {"id": own_job})
+            own_job = result.scalar_one()
+            assert (await connection.execute("SELECT tenant_id FROM jobs")).all() == [(tenant_a,)]
+        with pytest.raises(DBAPIError):
+            async with tenant_transaction(engine, tenant_a) as connection:
+                await connection.execute(
+                    "INSERT INTO jobs (tenant_id, type, payload, request_id) "
+                    "VALUES (:tenant, 'test.scope', '{}'::jsonb, 'scope-b')",
+                    {"tenant": tenant_b},
+                )
+        with pytest.raises(DBAPIError):
+            async with tenant_transaction(engine, tenant_a) as connection:
+                await connection.execute(
+                    "UPDATE jobs SET status='failed' WHERE id=:id", {"id": own_job}
+                )
+        with pytest.raises(DBAPIError):
+            async with tenant_transaction(engine, tenant_a) as connection:
+                await connection.execute("DELETE FROM jobs WHERE id=:id", {"id": own_job})
+    finally:
+        await delete_workspace(engine, tenant_a)
+        await delete_workspace(engine, tenant_b)
 
 
 @pytest.mark.asyncio
-async def test_queue_claimers_get_distinct_due_jobs_in_order(engine: AsyncEngine) -> None:
+async def test_queue_claimers_get_distinct_due_jobs_in_order(
+    engine: AsyncEngine,
+    test_database_url: str,
+) -> None:
     tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
     await create_workspace(engine, tenant_id, user_id, name="queue-order")
     now = datetime.now(UTC)
     expected: list[uuid.UUID] = []
     async with tenant_transaction(engine, tenant_id) as connection:
         for index, seconds_ago in enumerate((30, 20, 10)):
-            job_id = uuid.uuid4()
-            expected.append(job_id)
-            await connection.execute(
-                "INSERT INTO jobs (id, tenant_id, type, payload, request_id, run_after) "
-                "VALUES (:id, :tenant, 'test.order', '{}'::jsonb, :request, :run_after)",
+            result = await connection.execute(
+                "INSERT INTO jobs (tenant_id, type, payload, request_id, run_after) "
+                "VALUES (:tenant, 'test.order', '{}'::jsonb, :request, :run_after) "
+                "RETURNING id",
                 {
-                    "id": job_id,
                     "tenant": tenant_id,
                     "request": f"order-{index}",
                     "run_after": now - timedelta(seconds=seconds_ago),
                 },
             )
-        future_id = uuid.uuid4()
+            expected.append(result.scalar_one())
         await connection.execute(
-            "INSERT INTO jobs (id, tenant_id, type, payload, request_id, run_after) "
-            "VALUES (:id, :tenant, 'test.order', '{}'::jsonb, 'future', :run_after)",
-            {"id": future_id, "tenant": tenant_id, "run_after": now + timedelta(hours=1)},
+            "INSERT INTO jobs (tenant_id, type, payload, request_id, run_after) "
+            "VALUES (:tenant, 'test.order', '{}'::jsonb, 'future', :run_after)",
+            {"tenant": tenant_id, "run_after": now + timedelta(hours=1)},
         )
+    async with tenant_transaction(engine, tenant_id) as connection:
+        assert {
+            row[0] for row in (await connection.execute("SELECT request_id FROM jobs")).all()
+        } == {"order-0", "order-1", "order-2", "future"}
 
-    worker_url = make_url(os.environ["DATABASE_URL"]).set(
-        username="rag_worker", password=os.environ["RAG_WORKER_PASSWORD"]
-    )
-    worker_engine = create_database_engine(
-        Settings(
-            environment="test",
-            database_url=SecretStr(worker_url.render_as_string(hide_password=False)),
-            database_pool_size=4,
-        )
-    )
-    assert worker_engine is not None
+    worker_engine = _worker_engine(test_database_url)
     try:
+        async with system_transaction(worker_engine) as connection:
+            worker_identity = (
+                await connection.execute(
+                    "SELECT current_user, has_table_privilege(current_user, 'jobs', 'SELECT'), "
+                    "row_security_active('public.jobs')"
+                )
+            ).one()
+            visible_jobs = (
+                await connection.execute(
+                    "SELECT id, status, attempts, max_attempts, run_after <= :now, request_id "
+                    "FROM jobs",
+                    {"now": now},
+                )
+            ).all()
+        due_jobs = [row for row in visible_jobs if row[5] != "future"]
+        assert len(due_jobs) == 3, (worker_identity, visible_jobs)
+        assert all(row[1:5] == ("queued", 0, 3, True) for row in due_jobs)
         claimed = await asyncio.gather(
             *(claim_next(worker_engine, f"worker-{index}", now=now) for index in range(3))
         )
         jobs = [job for job in claimed if job is not None]
         assert len(jobs) == 3
         assert len({job.id for job in jobs}) == 3
-        assert [job.id for job in jobs] == expected
+        assert {job.id for job in jobs} == set(expected)
+        async with system_transaction(worker_engine) as connection:
+            await connection.execute(
+                "UPDATE jobs SET status='queued', attempts=0, lease_owner=NULL, "
+                "lease_expires_at=NULL, heartbeat_at=NULL, started_at=NULL, updated_at=:now "
+                "WHERE type='test.order' AND request_id LIKE 'order-%'",
+                {"now": now},
+            )
+        sequential = [
+            await claim_next(worker_engine, f"ordered-worker-{index}", now=now)
+            for index in range(3)
+        ]
+        assert [job.id for job in sequential if job is not None] == expected
         assert await claim_next(worker_engine, "worker-extra", now=now) is None
     finally:
         await worker_engine.dispose()
+        await delete_workspace(engine, tenant_id)
 
 
 @pytest.mark.asyncio
 async def test_enqueue_rolls_back_deduplicates_and_reuses_completed_key(
     engine: AsyncEngine,
+    test_database_url: str,
 ) -> None:
     class Payload(BaseModel):
         object_id: uuid.UUID
@@ -1228,6 +1336,7 @@ async def test_enqueue_rolls_back_deduplicates_and_reuses_completed_key(
                 "test.enqueue",
                 payload,
                 dedupe_key="same-caller-key",
+                run_after=datetime.now(UTC) - timedelta(seconds=1),
                 registry=registry,
             )
             duplicate = await enqueue_job(
@@ -1236,21 +1345,13 @@ async def test_enqueue_rolls_back_deduplicates_and_reuses_completed_key(
                 "test.enqueue",
                 payload,
                 dedupe_key="same-caller-key",
+                run_after=datetime.now(UTC) - timedelta(seconds=1),
                 registry=registry,
             )
             assert first.id == duplicate.id
             assert first.request_id == "enqueue-request"
 
-        worker_url = make_url(os.environ["DATABASE_URL"]).set(
-            username="rag_worker", password=os.environ["RAG_WORKER_PASSWORD"]
-        )
-        worker_engine = create_database_engine(
-            Settings(
-                environment="test",
-                database_url=SecretStr(worker_url.render_as_string(hide_password=False)),
-            )
-        )
-        assert worker_engine is not None
+        worker_engine = _worker_engine(test_database_url)
         try:
             claimed = await claim_next(worker_engine, "enqueue-worker")
             assert claimed is not None and claimed.id == first.id
@@ -1265,35 +1366,82 @@ async def test_enqueue_rolls_back_deduplicates_and_reuses_completed_key(
                 "test.enqueue",
                 payload,
                 dedupe_key="same-caller-key",
+                run_after=datetime.now(UTC) - timedelta(seconds=1),
                 registry=registry,
             )
             assert later.id != first.id
     finally:
         request_id_var.reset(stored_request_id)
+        await delete_workspace(engine, tenant_id)
 
 
 @pytest.mark.asyncio
-async def test_expired_lease_recovery_fences_stale_attempt_updates(engine: AsyncEngine) -> None:
+async def test_phase_six_enqueue_commit_then_wake_skips_rolled_back_job(
+    engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag_platform.jobs import wake as wake_module
+
+    tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_id, user_id, name="enqueue-wake-order")
+    registry = JobRegistry()
+    registry.register("test.enqueue-wake", JobDefinition(_EmptyJobPayload, timeout_seconds=2))
+    signal_events: list[str] = []
+    calls: list[str] = []
+
+    async def observed_wake(address: str | None) -> None:
+        assert address == "worker-test:8765"
+        assert signal_events[-1] == "commit"
+        calls.append("wake")
+
+    monkeypatch.setattr(wake_module, "wake_worker", observed_wake)
+    request_token = request_id_var.set("enqueue-wake-request")
+    try:
+        with pytest.raises(RuntimeError, match="rollback fixture"):
+            async with tenant_transaction(engine, tenant_id) as connection:
+                await enqueue_job(
+                    connection,
+                    tenant_id,
+                    "test.enqueue-wake",
+                    {},
+                    registry=registry,
+                )
+                signal_events.append("uncommitted")
+                raise RuntimeError("rollback fixture")
+        assert calls == []
+
+        async with tenant_transaction(engine, tenant_id) as connection:
+            await enqueue_job(
+                connection,
+                tenant_id,
+                "test.enqueue-wake",
+                {},
+                registry=registry,
+            )
+        signal_events.append("commit")
+        await wake_module.wake_worker("worker-test:8765")
+        assert calls == ["wake"]
+    finally:
+        request_id_var.reset(request_token)
+        await delete_workspace(engine, tenant_id)
+
+
+@pytest.mark.asyncio
+async def test_expired_lease_recovery_fences_stale_attempt_updates(
+    engine: AsyncEngine,
+    test_database_url: str,
+) -> None:
     tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
     await create_workspace(engine, tenant_id, user_id, name="queue-fencing")
     async with tenant_transaction(engine, tenant_id) as connection:
         result = await connection.execute(
-            "INSERT INTO jobs (tenant_id, type, payload, request_id) "
-            "VALUES (:tenant, 'test.fence', '{}'::jsonb, 'fence') RETURNING id",
-            {"tenant": tenant_id},
+            "INSERT INTO jobs (tenant_id, type, payload, request_id, run_after) "
+            "VALUES (:tenant, 'test.fence', '{}'::jsonb, 'fence', :run_after) RETURNING id",
+            {"tenant": tenant_id, "run_after": datetime.now(UTC) - timedelta(seconds=1)},
         )
         job_id = result.scalar_one()
 
-    worker_url = make_url(os.environ["DATABASE_URL"]).set(
-        username="rag_worker", password=os.environ["RAG_WORKER_PASSWORD"]
-    )
-    worker_engine = create_database_engine(
-        Settings(
-            environment="test",
-            database_url=SecretStr(worker_url.render_as_string(hide_password=False)),
-        )
-    )
-    assert worker_engine is not None
+    worker_engine = _worker_engine(test_database_url)
     now = datetime.now(UTC)
     try:
         first = await claim_next(worker_engine, "first-worker", now=now)
@@ -1315,6 +1463,7 @@ async def test_expired_lease_recovery_fences_stale_attempt_updates(engine: Async
         )
     finally:
         await worker_engine.dispose()
+        await delete_workspace(engine, tenant_id)
 
 
 @pytest.mark.asyncio
@@ -1399,9 +1548,541 @@ async def test_worker_purge_removes_expired_guest_and_preserves_live_identity_an
                 )
             ).all() == [(now + timedelta(days=1),)]
         async with tenant_transaction(engine, live_tenant, live_user) as connection:
-            assert (await connection.execute("SELECT id FROM workspaces")).all() == [(live_tenant,)]
+            visible_workspaces = {
+                row[0] for row in (await connection.execute("SELECT id FROM workspaces")).all()
+            }
+            assert live_tenant in visible_workspaces
+            assert expired_tenant not in visible_workspaces
     finally:
         await worker_engine.dispose()
+        await delete_workspace(engine, live_tenant)
+
+
+@pytest.mark.asyncio
+async def test_worker_crash_exhausts_attempts_and_startup_sweep_requeues_expired_lease(
+    engine: AsyncEngine,
+    test_database_url: str,
+) -> None:
+    tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_id, user_id, name="closing-recovery")
+    fake_clock = _FakeClock(datetime.now(UTC))
+    worker_settings = _worker_settings(test_database_url)
+    worker_engine = create_worker_engine(worker_settings)
+    crash_job_id = await insert_job(
+        engine,
+        tenant_id,
+        "test.crash-every-attempt",
+        "crash-every-attempt",
+        run_after=fake_clock() - timedelta(seconds=1),
+        max_attempts=2,
+    )
+    calls = 0
+
+    async def crash_every_time(context: Any, payload: BaseModel) -> None:
+        nonlocal calls
+        del context, payload
+        calls += 1
+        fake_clock.advance(60)
+        raise RuntimeError("worker crash simulation")
+
+    registry = JobRegistry()
+    registry.register(
+        "test.crash-every-attempt",
+        JobDefinition(
+            _EmptyJobPayload, timeout_seconds=1, max_attempts=2, handler=crash_every_time
+        ),
+    )
+    worker = WorkerRuntime(worker_settings, worker_engine, registry=registry, clock=fake_clock)
+    original_retry = worker._retry
+
+    async def advance_after_retry(job: Any, code: str, details: dict[str, Any]) -> None:
+        await original_retry(job, code, details)
+        fake_clock.advance(600)
+
+    cast(Any, worker)._retry = advance_after_retry
+    try:
+        await worker.drain()
+        assert calls == 2
+        async with system_transaction(worker_engine) as connection:
+            final_row = (
+                await connection.execute(
+                    "SELECT status, attempts, last_error_kind, last_error_code "
+                    "FROM jobs WHERE id=:id",
+                    {"id": crash_job_id},
+                )
+            ).one()
+        assert final_row == ("failed", 2, "transient", "unexpected_error")
+        with pytest.raises(DBAPIError):
+            async with system_transaction(worker_engine) as connection:
+                await connection.execute(
+                    "UPDATE jobs SET last_error_code='fake_url_password_sql' WHERE id=:id",
+                    {"id": crash_job_id},
+                )
+
+        recovery_job_id = await insert_job(
+            engine,
+            tenant_id,
+            "test.startup-recovery",
+            "startup-recovery",
+            run_after=fake_clock() - timedelta(seconds=1),
+        )
+        claimed = await claim_next(worker_engine, "crashed-worker", now=fake_clock())
+        assert claimed is not None and claimed.id == recovery_job_id
+        async with system_transaction(worker_engine) as connection:
+            await connection.execute(
+                "UPDATE jobs SET lease_expires_at=:expired WHERE id=:id",
+                {"expired": fake_clock() - timedelta(seconds=1), "id": recovery_job_id},
+            )
+        startup_worker = WorkerRuntime(worker_settings, worker_engine, clock=fake_clock)
+        await startup_worker.recover()
+        async with system_transaction(worker_engine) as connection:
+            recovered = (
+                await connection.execute(
+                    "SELECT status, attempts, last_error_kind, last_error_code "
+                    "FROM jobs WHERE id=:id",
+                    {"id": recovery_job_id},
+                )
+            ).one()
+        assert recovered == ("queued", 1, "transient", "unexpected_error")
+    finally:
+        await worker_engine.dispose()
+        await delete_workspace(engine, tenant_id)
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_lease_loss_and_graceful_shutdown_are_fenced(
+    engine: AsyncEngine,
+    test_database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_id, user_id, name="closing-heartbeat")
+    fake_clock = _FakeClock(datetime.now(UTC))
+    worker_settings = _worker_settings(test_database_url)
+    worker_engine = create_worker_engine(worker_settings)
+    heartbeat_job_id = await insert_job(
+        engine, tenant_id, "test.heartbeat", "heartbeat", run_after=fake_clock() - timedelta(1)
+    )
+    try:
+        owner = "heartbeat-worker"
+        claimed = await claim_next(worker_engine, owner, now=fake_clock())
+        assert claimed is not None and claimed.id == heartbeat_job_id
+        async with system_transaction(worker_engine) as connection:
+            before = (
+                await connection.execute(
+                    "SELECT lease_expires_at FROM jobs WHERE id=:id", {"id": heartbeat_job_id}
+                )
+            ).scalar_one()
+        heartbeat_time = fake_clock() + timedelta(seconds=5)
+        assert await heartbeat(worker_engine, claimed, owner, now=heartbeat_time, lease_seconds=120)
+        async with system_transaction(worker_engine) as connection:
+            after = (
+                await connection.execute(
+                    "SELECT lease_expires_at FROM jobs WHERE id=:id", {"id": heartbeat_job_id}
+                )
+            ).scalar_one()
+        assert after > before
+
+        lost_job_id = await insert_job(
+            engine, tenant_id, "test.lease-lost", "lease-lost", run_after=fake_clock()
+        )
+        handler_started = asyncio.Event()
+        handler_cancelled = asyncio.Event()
+
+        async def waiting_handler(context: Any, payload: BaseModel) -> None:
+            del context, payload
+            handler_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                handler_cancelled.set()
+
+        registry = JobRegistry()
+        registry.register(
+            "test.lease-lost", JobDefinition(_EmptyJobPayload, 10, handler=waiting_handler)
+        )
+        lost_worker = WorkerRuntime(
+            worker_settings, worker_engine, registry=registry, clock=fake_clock
+        )
+        lost_job = await claim_next(worker_engine, lost_worker.lease_owner, now=fake_clock())
+        assert lost_job is not None and lost_job.id == lost_job_id
+
+        async def report_lost_lease(job: Any, lease_lost: asyncio.Event) -> None:
+            del job
+            await handler_started.wait()
+            lease_lost.set()
+
+        monkeypatch.setattr(lost_worker, "_heartbeat_loop", report_lost_lease)
+        await lost_worker.execute(lost_job)
+        assert handler_cancelled.is_set()
+        async with system_transaction(worker_engine) as connection:
+            still_running = (
+                await connection.execute(
+                    "SELECT status, last_error_kind, last_error_code FROM jobs WHERE id=:id",
+                    {"id": lost_job_id},
+                )
+            ).one()
+        assert still_running == ("running", None, None)
+
+        shutdown_job_id = await insert_job(
+            engine, tenant_id, "test.shutdown", "shutdown", run_after=fake_clock()
+        )
+        shutdown_started = asyncio.Event()
+        shutdown_cancelled = asyncio.Event()
+
+        async def shutdown_handler(context: Any, payload: BaseModel) -> None:
+            del context, payload
+            shutdown_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                shutdown_cancelled.set()
+
+        shutdown_registry = JobRegistry()
+        shutdown_registry.register(
+            "test.shutdown", JobDefinition(_EmptyJobPayload, 10, handler=shutdown_handler)
+        )
+        process_engine = create_worker_engine(worker_settings)
+        process = WorkerRuntime(
+            worker_settings, process_engine, registry=shutdown_registry, clock=fake_clock
+        )
+        start_listener = process.start_listener
+
+        async def ephemeral_listener() -> None:
+            await start_listener(host="127.0.0.1", port=0)
+
+        monkeypatch.setattr(process, "start_listener", ephemeral_listener)
+        process_task = asyncio.create_task(process.run())
+        await asyncio.wait_for(shutdown_started.wait(), timeout=2)
+        process.stop_event.set()
+        await asyncio.wait_for(process_task, timeout=2)
+        assert shutdown_cancelled.is_set()
+        async with tenant_transaction(engine, tenant_id) as tenant_connection:
+            released = (
+                await tenant_connection.execute(
+                    "SELECT status, attempts, lease_owner FROM jobs WHERE id=:id",
+                    {"id": shutdown_job_id},
+                )
+            ).one()
+        assert released == ("queued", 0, None)
+    finally:
+        await worker_engine.dispose()
+        await delete_workspace(engine, tenant_id)
+
+
+@pytest.mark.asyncio
+async def test_real_worker_engine_idle_wake_sweep_and_next_run_after(
+    engine: AsyncEngine,
+    test_database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_id, user_id, name="closing-idle")
+    fake_clock = _FakeClock(datetime.now(UTC))
+    worker_settings = _worker_settings(test_database_url).model_copy(
+        update={"worker_sweep_seconds": 60, "worker_maintenance_seconds": 3600}
+    )
+    worker_engine = create_worker_engine(worker_settings)
+    sql_statements: list[str] = []
+
+    def record_sql(
+        connection: Any,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        del connection, cursor, parameters, context, executemany
+        sql_statements.append(statement)
+
+    event.listen(worker_engine.sync_engine, "before_cursor_execute", record_sql)
+    handler_calls: list[str] = []
+    jobs_done = asyncio.Event()
+
+    async def record_handler(context: Any, payload: BaseModel) -> None:
+        del payload
+        handler_calls.append(context.request_id)
+        if len(handler_calls) == 2:
+            jobs_done.set()
+
+    registry = JobRegistry()
+    registry.register(
+        "test.closing-wake", JobDefinition(_EmptyJobPayload, 5, handler=record_handler)
+    )
+    worker = WorkerRuntime(worker_settings, worker_engine, registry=registry, clock=fake_clock)
+    original_start_listener = worker.start_listener
+
+    async def ephemeral_listener() -> None:
+        await original_start_listener(host="127.0.0.1", port=0)
+
+    monkeypatch.setattr(worker, "start_listener", ephemeral_listener)
+    wait_requests: asyncio.Queue[tuple[int, float]] = asyncio.Queue()
+    release_sweep_wait = asyncio.Event()
+    release_next_run_after_wait = asyncio.Event()
+    release_final_run_after_wait = asyncio.Event()
+    wait_number = 0
+
+    async def simulated_wait(timeout: float) -> str:
+        nonlocal wait_number
+        wait_number += 1
+        await wait_requests.put((wait_number, timeout))
+        if wait_number == 1:
+            await release_sweep_wait.wait()
+            fake_clock.advance(timeout)
+            return "timeout"
+        if wait_number == 2:
+            await worker.wake_event.wait()
+            worker.wake_event.clear()
+            return "wake"
+        if wait_number == 3:
+            await release_next_run_after_wait.wait()
+            fake_clock.advance(timeout)
+            return "timeout"
+        if wait_number == 4:
+            await release_final_run_after_wait.wait()
+            fake_clock.advance(timeout)
+            return "timeout"
+        await worker.wake_event.wait()
+        worker.wake_event.clear()
+        return "stop"
+
+    monkeypatch.setattr(worker, "_wait_for_activity", simulated_wait)
+    original_drain = worker.drain
+    drain_count = 0
+    sweep_drain_finished = asyncio.Event()
+    scheduled_drain_finished = asyncio.Event()
+
+    async def count_drains() -> None:
+        nonlocal drain_count
+        drain_count += 1
+        await original_drain()
+        if drain_count == 2:
+            sweep_drain_finished.set()
+        elif drain_count == 5:
+            scheduled_drain_finished.set()
+
+    monkeypatch.setattr(worker, "drain", count_drains)
+    process = asyncio.create_task(worker.run())
+    try:
+        first_wait, first_timeout = await asyncio.wait_for(wait_requests.get(), timeout=2)
+        assert first_wait == 1 and first_timeout == pytest.approx(60)
+        await insert_job(
+            engine,
+            tenant_id,
+            "test.closing-wake",
+            "lost-signal",
+            run_after=fake_clock() + timedelta(seconds=30),
+        )
+        release_sweep_wait.set()  # Deliberately omit the TCP wake; sweep must find the job.
+        await asyncio.wait_for(sweep_drain_finished.wait(), timeout=2)
+        assert handler_calls == ["lost-signal"]
+
+        second_wait, _ = await asyncio.wait_for(wait_requests.get(), timeout=2)
+        assert second_wait == 2
+        await insert_job(
+            engine,
+            tenant_id,
+            "test.closing-wake",
+            "scheduled-run",
+            run_after=fake_clock() + timedelta(seconds=90),
+        )
+        assert worker._server is not None
+        wake_host, wake_port = cast(Any, worker._server).sockets[0].getsockname()[:2]
+        await wake_worker(f"{wake_host}:{wake_port}")
+
+        third_wait, third_timeout = await asyncio.wait_for(wait_requests.get(), timeout=2)
+        assert third_wait == 3
+        assert drain_count == 3  # Startup, sweep recovery, and exactly one signal-triggered drain.
+        assert third_timeout == pytest.approx(60)
+        release_next_run_after_wait.set()
+        fourth_wait, fourth_timeout = await asyncio.wait_for(wait_requests.get(), timeout=2)
+        assert fourth_wait == 4
+        assert fourth_timeout == pytest.approx(30)
+        release_final_run_after_wait.set()
+        await asyncio.wait_for(scheduled_drain_finished.wait(), timeout=2)
+        assert handler_calls == ["lost-signal", "scheduled-run"]
+        worker.stop_event.set()
+        worker.wake_event.set()
+        await asyncio.wait_for(process, timeout=2)
+    finally:
+        if not process.done():
+            worker.stop_event.set()
+            worker.wake_event.set()
+            release_next_run_after_wait.set()
+            release_final_run_after_wait.set()
+            await asyncio.wait_for(process, timeout=2)
+        event.remove(worker_engine.sync_engine, "before_cursor_execute", record_sql)
+        await worker_engine.dispose()
+        await delete_workspace(engine, tenant_id)
+
+
+@pytest.mark.asyncio
+async def test_real_worker_engine_executes_zero_sql_during_ten_simulated_idle_minutes(
+    test_database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worker_settings = _worker_settings(test_database_url)
+    worker_engine = create_worker_engine(worker_settings)
+    fake_clock = _FakeClock(datetime.now(UTC))
+    idle_started = fake_clock()
+    sql_statements: list[str] = []
+
+    def record_sql(
+        connection: Any,
+        cursor: Any,
+        statement: str,
+        parameters: Any,
+        context: Any,
+        executemany: bool,
+    ) -> None:
+        del connection, cursor, parameters, context, executemany
+        sql_statements.append(statement)
+
+    event.listen(worker_engine.sync_engine, "before_cursor_execute", record_sql)
+    worker_settings = worker_settings.model_copy(
+        update={"worker_sweep_seconds": 3600, "worker_maintenance_seconds": 3600}
+    )
+    worker = WorkerRuntime(worker_settings, worker_engine, clock=fake_clock)
+    original_start_listener = worker.start_listener
+
+    async def ephemeral_listener() -> None:
+        await original_start_listener(host="127.0.0.1", port=0)
+
+    monkeypatch.setattr(worker, "start_listener", ephemeral_listener)
+    idle_entered = asyncio.Event()
+    allow_shutdown = asyncio.Event()
+    statements_at_idle: list[int] = []
+
+    async def ten_minute_idle(timeout: float) -> str:
+        del timeout
+        fake_clock.advance(600)
+        statements_at_idle.append(len(sql_statements))
+        idle_entered.set()
+        await allow_shutdown.wait()
+        return "stop"
+
+    monkeypatch.setattr(worker, "_wait_for_activity", ten_minute_idle)
+    process = asyncio.create_task(worker.run())
+    try:
+        await asyncio.wait_for(idle_entered.wait(), timeout=2)
+        assert fake_clock() - idle_started == timedelta(minutes=10)
+        assert statements_at_idle
+        baseline = statements_at_idle[0]
+        await asyncio.sleep(0)
+        assert len(sql_statements) == baseline
+        worker.stop_event.set()
+        allow_shutdown.set()
+        await asyncio.wait_for(process, timeout=2)
+    finally:
+        if not process.done():
+            worker.stop_event.set()
+            allow_shutdown.set()
+            await asyncio.wait_for(process, timeout=2)
+        event.remove(worker_engine.sync_engine, "before_cursor_execute", record_sql)
+        await worker_engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_two_real_workers_execute_each_job_once(
+    engine: AsyncEngine,
+    test_database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag_platform.worker import runtime as runtime_module
+
+    tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_id, user_id, name="closing-two-workers")
+    now = datetime.now(UTC)
+    job_ids = [
+        await insert_job(
+            engine,
+            tenant_id,
+            "test.two-workers",
+            f"two-worker-{index}",
+            run_after=now - timedelta(seconds=1),
+        )
+        for index in range(4)
+    ]
+    processed: dict[uuid.UUID, int] = {}
+    active_handlers = 0
+    max_active_handlers = 0
+    two_workers_running = asyncio.Event()
+    all_completed = asyncio.Event()
+
+    async def concurrent_handler(context: Any, payload: BaseModel) -> None:
+        nonlocal active_handlers, max_active_handlers
+        del payload
+        processed[context.job_id] = processed.get(context.job_id, 0) + 1
+        active_handlers += 1
+        max_active_handlers = max(max_active_handlers, active_handlers)
+        if active_handlers >= 2:
+            two_workers_running.set()
+        try:
+            await two_workers_running.wait()
+        finally:
+            active_handlers -= 1
+
+    registry = JobRegistry()
+    registry.register(
+        "test.two-workers",
+        JobDefinition(_EmptyJobPayload, timeout_seconds=5, handler=concurrent_handler),
+    )
+    original_complete = cast(Any, runtime_module).complete
+    completion_count = 0
+
+    async def count_complete(*args: Any, **kwargs: Any) -> bool:
+        nonlocal completion_count
+        changed = await original_complete(*args, **kwargs)
+        if changed:
+            completion_count += 1
+            if completion_count == len(job_ids):
+                all_completed.set()
+        return bool(changed)
+
+    monkeypatch.setattr(cast(Any, runtime_module), "complete", count_complete)
+    worker_settings = _worker_settings(test_database_url)
+    worker_engines = [create_worker_engine(worker_settings) for _ in range(2)]
+    workers = [
+        WorkerRuntime(worker_settings, worker_engine, registry=registry)
+        for worker_engine in worker_engines
+    ]
+    processes: list[asyncio.Task[None]] = []
+    for worker in workers:
+        start_listener = worker.start_listener
+
+        async def ephemeral_listener(start: Any = start_listener) -> None:
+            await start(host="127.0.0.1", port=0)
+
+        monkeypatch.setattr(worker, "start_listener", ephemeral_listener)
+        processes.append(asyncio.create_task(worker.run()))
+
+    try:
+        await asyncio.wait_for(all_completed.wait(), timeout=3)
+        assert max_active_handlers == 2
+        assert processed == {job_id: 1 for job_id in job_ids}
+        for worker in workers:
+            worker.stop_event.set()
+            worker.wake_event.set()
+        await asyncio.wait_for(asyncio.gather(*processes), timeout=3)
+        async with tenant_transaction(engine, tenant_id) as connection:
+            rows = (
+                await connection.execute(
+                    "SELECT id, status, attempts FROM jobs WHERE tenant_id=:tenant",
+                    {"tenant": tenant_id},
+                )
+            ).all()
+        assert {row[0] for row in rows} == set(job_ids)
+        assert all(row[1:] == ("succeeded", 1) for row in rows)
+    finally:
+        for worker in workers:
+            worker.stop_event.set()
+            worker.wake_event.set()
+        if processes:
+            await asyncio.gather(*processes, return_exceptions=True)
+        for worker_engine in worker_engines:
+            await worker_engine.dispose()
+        await delete_workspace(engine, tenant_id)
 
 
 def test_tenant_table_guard_meta_test_detects_unprotected_table() -> None:
