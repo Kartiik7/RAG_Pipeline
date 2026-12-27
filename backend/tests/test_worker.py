@@ -55,7 +55,8 @@ def _job(job_type: str = "test.failure") -> Job:
     )
 
 
-def test_worker_settings_rejects_missing_database_url() -> None:
+def test_worker_settings_rejects_missing_database_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("WORKER_DATABASE_URL", raising=False)
     with pytest.raises(ValueError, match="WORKER_DATABASE_URL is required"):
         WorkerSettings.model_validate({})
 

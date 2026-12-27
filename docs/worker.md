@@ -1,6 +1,6 @@
 # Job worker (Phase 5)
 
-Phase 5 supplies a durable queue foundation. The shipped registry is empty; there are no production job handlers yet. A future phase must define each handler's identifier-only payload, tenant access, timeout, retry rules, and idempotency before registering it.
+Phase 5 supplies the durable queue foundation. Phase 6 registers `document.delete`, with an identifier-only document ID payload. Its tenant-scoped handler deletes each original object, its `stored_blobs` registry row, versions and document, in that order. Missing objects count as success; retrying after a crash is safe. Future handlers must define their payload, tenant access, timeout, retry rules and idempotency before registration.
 
 ## State machine and timing
 
@@ -31,6 +31,8 @@ Call `enqueue_job` on the `TenantConnection` yielded by `tenant_transaction`. Th
 After the transaction context commits, call `await wake_worker(settings.worker_wake_address)`. The function sends one best-effort byte and never raises if the listener is unavailable. Do not send the signal before commit: the worker could wake before the row is visible. The listener bounds input, coalesces signals, and is private to the Compose network.
 
 The worker performs one startup recovery sweep and drains due work. After a drain it asks PostgreSQL once for the next scheduled time, then waits for that deadline, a wake byte, or the hourly sweep. It issues no database queries while idle. Polling would keep a sleeping Neon compute active and spend its compute-hour quota. Lost signals are recovered by the startup and hourly sweeps.
+
+Expired guests and unlinked object registry records are cleaned during scheduled maintenance. Blob reconciliation deletes registry-only orphans after the configured grace period and performs an aged bucket listing sweep weekly. The sweep is report-only if the registry is empty while the bucket contains objects. A per-run deletion ceiling aborts excessive cleanup; logs report counts only.
 
 ## Tenant access and scheduled purge
 

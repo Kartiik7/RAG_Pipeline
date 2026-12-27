@@ -41,6 +41,8 @@ Open `http://127.0.0.1:8000/api/livez`. Interactive API documentation is at `htt
 
 For the frontend, run Vite at `http://localhost:5173`; its `/api` proxy forwards to this API. See the [frontend guide](docs/frontend.md).
 
+Phase 6 adds authenticated PDF upload, listing, download, versioning, deletion and private blob cleanup. See the [document lifecycle guide](docs/documents.md) for endpoint shapes, storage configuration and the Windows smoke checklist. Uploaded versions remain pending until ingestion is implemented.
+
 ## Local services and container
 
 From the repository root:

@@ -14,6 +14,9 @@ PostgreSQL is the source of truth. SQLAlchemy Core is used for API connections; 
 | `auth_flows` | `id uuid`, binding and state hashes, PKCE verifier, provider, timestamps | unique hashes, provider check, expiry index; identity exception |
 | `quota_usage` | `subject`, `quota_name`, `window_start`, `count` | composite primary key, nonnegative count; identity exception |
 | `jobs` | `id`, `tenant_id`, `type`, `payload`, status/attempt fields, lease/heartbeat fields, fixed error kind/code, dedupe key, request ID, lifecycle timestamps | tenant-owned, forced RLS; `rag_app` inserts/selects its tenant; `rag_worker` has the only cross-tenant queue policy and restricted scheduling updates |
+| `documents` | `id`, `tenant_id`, title, creator, timestamps, soft-delete timestamp, active version | tenant-owned, forced RLS; app and worker are transaction-tenant scoped |
+| `document_versions` | `id`, `tenant_id`, document, version number, status, fixed failure code, size, SHA-256, storage key, timestamps | tenant-owned, forced RLS; tenant/hash index; writes reject demo workspace |
+| `stored_blobs` | `storage_key`, nullable `version_id`, size, registration time | identity exception: global object registry required for orphan cleanup without cross-tenant reads; app inserts and links only, worker selects and deletes |
 
 UUID primary keys default to `gen_random_uuid()`; timestamps use `timestamptz`. No email is stored. Workspaces are tenants; the `tenant_id` column references `workspaces(id)`.
 
@@ -33,9 +36,32 @@ Classify every application table in one of three categories:
 
 1. **Tenant-owned:** has `tenant_id`; the creation migration must enable and force RLS, define explicit per-command policies, and grant least privilege. Policies must fail closed without transaction context.
 2. **Tenant root:** `workspaces`; has no `tenant_id`, but must have enabled and forced RLS, explicit policies, and least-privilege grants. It is not in the identity allowlist.
-3. **Identity exception:** has no `tenant_id` and is listed in `IDENTITY_EXCEPTION_TABLES` (`users`, `identities`, `sessions`, `auth_flows`, `quota_usage`).
+3. **Identity exception:** has no `tenant_id` and is listed in `IDENTITY_EXCEPTION_TABLES` (`users`, `identities`, `sessions`, `auth_flows`, `quota_usage`, `stored_blobs`). `stored_blobs` is global because reconciliation must compare registered object keys with bucket listings without granting worker cross-tenant reads of document rows.
 
-Database tests reject unclassified tables, verify forced RLS for tenant-owned and tenant-root tables, and include meta-tests for unprotected and unclassified tables. Later tenant tables must cascade from `workspaces`; later phases clean related files and index entries.
+Database tests reject unclassified tables, verify forced RLS for tenant-owned and tenant-root tables, and include meta-tests for unprotected and unclassified tables. **Every write policy on tenant-owned tables must include a check that the row's workspace kind is not `demo`**, for both `USING` and `WITH CHECK` where applicable. Reads from demo remain available; this prevents a missed API authorization check from changing shared demo content. Seeding the demo corpus in Phase 16 needs its own separately reviewed privileged path. Later tenant tables must cascade from `workspaces`; later phases clean related files and index entries.
+
+The reusable form for an `INSERT` policy is:
+
+```sql
+CREATE POLICY <table>_insert ON <table> FOR INSERT TO rag_app
+WITH CHECK (
+    tenant_id = current_tenant_id()
+    AND EXISTS (
+        SELECT 1 FROM workspaces w
+        WHERE w.id = tenant_id AND w.kind <> 'demo'
+    )
+);
+```
+
+For `UPDATE`, put the same predicate in both `USING` and `WITH CHECK`; for `DELETE`, use it in `USING`. A tenant-scoped `SELECT` policy may remain readable for demo rows.
+
+## Migration 0004 grants
+
+| Table | `rag_app` | `rag_worker` | RLS |
+|---|---|---|---|
+| `documents` | `SELECT, INSERT, UPDATE, DELETE` | `SELECT, DELETE` | enabled and forced; tenant context; write policies reject demo |
+| `document_versions` | `SELECT, INSERT, UPDATE, DELETE` | `SELECT, DELETE` | enabled and forced; tenant context; write policies reject demo |
+| `stored_blobs` | `SELECT, INSERT`, `UPDATE(version_id)` | `SELECT, DELETE` | global identity-exception registry; no tenant data read policy |
 
 ## Background jobs (Phase 5)
 

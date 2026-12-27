@@ -10,6 +10,7 @@
 - Tenant-owned tables have a `tenant_id` column and must receive `ENABLE` and `FORCE ROW LEVEL SECURITY`, explicit policies, and least-privilege grants in their creation migration.
 - `workspaces` is the separate tenant-root category: it has no `tenant_id`, has forced RLS, and is not an identity exception.
 - Identity-exception tables have no `tenant_id` and must be listed in the explicit `IDENTITY_EXCEPTION_TABLES` allowlist guarded by database tests.
+- Every write policy on a tenant-owned table must also reject a row whose workspace has kind `demo`; reads may include the shared demo tenant. Future tenant tables follow the same write check. Demo corpus seeding needs a separately reviewed privileged path.
 - Every application table must be classified as tenant-owned, tenant root, or identity exception. Database guards must reject unclassified tables and verify forced RLS on tenant-root tables.
 - Keep all API routes under `/api`.
 - Use pure ASGI middleware for request context and streaming compatibility.

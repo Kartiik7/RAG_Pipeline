@@ -7,6 +7,9 @@ from pydantic import ValidationError
 from rag_platform.core.config import WorkerSettings
 from rag_platform.core.request_context import configure_logging
 from rag_platform.db.engine import create_worker_engine
+from rag_platform.documents.worker import register_document_jobs
+from rag_platform.jobs.registry import JobRegistry
+from rag_platform.storage import create_blob_store
 from rag_platform.worker.runtime import WorkerRuntime
 
 logger = logging.getLogger("rag_platform.worker")
@@ -20,7 +23,10 @@ def _event_loop_factory() -> asyncio.AbstractEventLoop:
 
 async def run_worker(settings: WorkerSettings) -> None:
     engine = create_worker_engine(settings)
-    worker = WorkerRuntime(settings, engine)
+    blob_store = create_blob_store(settings)
+    registry = JobRegistry()
+    register_document_jobs(registry, blob_store)
+    worker = WorkerRuntime(settings, engine, registry=registry, blob_store=blob_store)
     await worker.run()
 
 

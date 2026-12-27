@@ -10,6 +10,8 @@
 
 The dependency lock excludes package releases uploaded after 8 December 2026 so that newly released dependencies are not selected before they have aged for 14 days. Qdrant 1.20.4 is pinned because it is an explicit Phase 1 choice.
 
+Phase 6 adds `boto3==1.44.20` (PyPI release 7 December 2026; Apache-2.0; universal `py3-none-any` wheel, so Arm64-compatible) and dev-only `moto[s3]==5.2.6` (23 November 2026; Apache-2.0; universal wheel, so Arm64-compatible). Both met the 14-day rule when selected on 27 December. The production boto3/botocore/s3transfer/jmespath files add about 23 MB installed to the Python environment; Moto is dev-only and does not enter the production image.
+
 Phase 3 promotes the already-pinned `httpx==0.29.0` from development to runtime dependencies. PyPI lists its release date as 26 November 2026, BSD-3-Clause license, and a `py3-none-any` wheel, so it is architecture independent and supports Arm64. It is 28 days old on 24 December 2026, meeting the 14-day dependency rule.
 
 ## Environment
@@ -48,6 +50,12 @@ Copy-Item .env.example .env
 | `GUEST_SESSIONS_PER_HOUR_PER_IP`, `GUEST_SESSIONS_PER_DAY_PER_IP`, `GUEST_SESSIONS_GLOBAL_PER_DAY` | API | Guest creation limits |
 | `AUTH_RATE_LIMIT_PER_MINUTE`, `API_RATE_LIMIT_PER_MINUTE`, `SESSION_RATE_LIMIT_PER_MINUTE` | API | Authentication, coarse API, and reusable session limits |
 | `TRUSTED_PROXY_CIDRS` | API | CIDRs trusted to supply `X-Forwarded-For`; empty trusts none |
+| `BLOB_STORE`, `BLOB_LOCAL_ROOT` | API, worker | `local` or `oci`; local private object root (shared volume in Compose) |
+| `OCI_S3_ENDPOINT`, `OCI_S3_REGION`, `OCI_S3_BUCKET` | API, worker | OCI S3-compatible endpoint, region and private bucket |
+| `OCI_S3_ACCESS_KEY`, `OCI_S3_SECRET_KEY` | API, worker | OCI S3 compatibility credentials; secrets, keep local |
+| `REGISTERED_UPLOAD_BYTES_LIMIT`, `WORKSPACE_DOCUMENT_LIMIT`, `WORKSPACE_STORED_BYTES_LIMIT` | API | Per-upload and per-workspace registered limits |
+| `USER_UPLOADS_PER_DAY`, `GLOBAL_UPLOAD_BYTES_PER_DAY`, `UPLOAD_RATE_LIMIT_PER_MINUTE` | API | Daily upload quotas and session rate limit |
+| `BLOB_ORPHAN_GRACE_SECONDS`, `BLOB_RECONCILE_DELETE_CEILING` | API, worker | Orphan retention and maximum deletions per reconciliation |
 
 The API reads its settings from process environment variables. Docker Compose reads the root `.env` file automatically. Do not commit `.env` or use real credentials in `.env.example`.
 
@@ -96,7 +104,7 @@ docker compose down
 
 The default stack starts PostgreSQL 17.11 and Qdrant 1.20.4; both ports bind to `127.0.0.1`. The API container is opt-in under the `app` profile.
 
-The `app` profile also starts the separate durable-job worker. Its wake listener is exposed only on the Compose network, never published to the host. For local processes, start the worker from `backend` with `uv run --env-file ../.env python -m rag_platform.worker`; see [`worker.md`](worker.md).
+The `app` profile also starts the separate durable-job worker. Its wake listener is exposed only on the Compose network, never published to the host. API and worker share the `blob_data` volume. Local filesystem storage is the default; production requires OCI. For local processes, set `PYTHONPATH=src`, then start the worker from `backend` with `uv run --env-file ../.env python -m rag_platform.worker`; use the same absolute `BLOB_LOCAL_ROOT` for API and worker, and set `WORKER_WAKE_ADDRESS=127.0.0.1:8765` for prompt local deletion. See [`worker.md`](worker.md) and [`documents.md`](documents.md).
 
 To discard the local database and Qdrant data and rebuild the stack from scratch:
 
