@@ -1,7 +1,7 @@
 from collections.abc import Iterable
 
 IDENTITY_EXCEPTION_TABLES = frozenset(
-    {"users", "identities", "sessions", "auth_flows", "quota_usage"}
+    {"users", "identities", "sessions", "auth_flows", "quota_usage", "stored_blobs"}
 )
 TENANT_ROOT_TABLES = frozenset({"workspaces"})
 

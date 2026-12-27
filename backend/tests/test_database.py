@@ -105,7 +105,7 @@ async def engine(test_database_url: str) -> AsyncIterator[AsyncEngine]:
         ) as connection:
             connection.execute(
                 "TRUNCATE TABLE users, identities, workspaces, memberships, sessions, "
-                "auth_flows, quota_usage, jobs CASCADE"
+                "auth_flows, quota_usage, jobs, documents, document_versions, stored_blobs CASCADE"
             )
 
 
@@ -2099,3 +2099,72 @@ def test_identity_table_guard_meta_test_detects_unlisted_table() -> None:
     assert unclassified_unscoped_tables(["users", "future_unscoped_table"]) == [
         "future_unscoped_table"
     ]
+
+
+@pytest.mark.asyncio
+async def test_documents_are_forced_tenant_rls_and_demo_writes_are_rejected(
+    engine: AsyncEngine,
+) -> None:
+    user_id = uuid.uuid4()
+    own_tenant = uuid.uuid4()
+    demo_tenant = uuid.uuid4()
+    async with system_transaction(engine) as connection:
+        await connection.execute(
+            "INSERT INTO users(id,kind) VALUES (:id,'registered')", {"id": user_id}
+        )
+    async with tenant_transaction(engine, demo_tenant) as connection:
+        await connection.execute(
+            "INSERT INTO workspaces(id,kind,name) VALUES (:id,'demo','Demo workspace')",
+            {"id": demo_tenant},
+        )
+    with pytest.raises(DBAPIError):
+        async with tenant_transaction(engine, demo_tenant) as connection:
+            await connection.execute(
+                "INSERT INTO documents(tenant_id,title,created_by) "
+                "VALUES (:tenant,'blocked.pdf',:user)",
+                {"tenant": demo_tenant, "user": user_id},
+            )
+
+    async with tenant_transaction(engine, own_tenant) as connection:
+        await connection.execute(
+            "INSERT INTO workspaces(id,kind,name) VALUES (:id,'personal','Documents')",
+            {"id": own_tenant},
+        )
+        document_id = (
+            await connection.execute(
+                "INSERT INTO documents(tenant_id,title,created_by) "
+                "VALUES (:tenant,'good.pdf',:user) RETURNING id",
+                {"tenant": own_tenant, "user": user_id},
+            )
+        ).scalar_one()
+        version_id = (
+            await connection.execute(
+                """INSERT INTO document_versions(
+                   tenant_id,document_id,version_number,size_bytes,sha256,storage_key)
+               VALUES (:tenant,:document,1,8,:sha,:key) RETURNING id""",
+                {
+                    "tenant": own_tenant,
+                    "document": document_id,
+                    "sha": b"x" * 32,
+                    "key": "blobs/" + uuid.uuid4().hex,
+                },
+            )
+        ).scalar_one()
+    async with system_transaction(engine) as connection:
+        await connection.execute(
+            "INSERT INTO stored_blobs(storage_key,version_id,size_bytes) VALUES (:key,:version,8)",
+            {"key": "blobs/" + uuid.uuid4().hex, "version": version_id},
+        )
+        catalog = await connection.execute(
+            """SELECT relrowsecurity,relforcerowsecurity FROM pg_class
+               WHERE relname IN ('documents','document_versions') ORDER BY relname"""
+        )
+        assert catalog.all() == [(True, True), (True, True)]
+        version_update = await connection.execute(
+            "SELECT has_column_privilege('rag_app','stored_blobs','version_id','UPDATE')"
+        )
+        assert version_update.scalar_one()
+        size_update = await connection.execute(
+            "SELECT has_column_privilege('rag_app','stored_blobs','size_bytes','UPDATE')"
+        )
+        assert not size_update.scalar_one()

@@ -5,6 +5,7 @@ description = "Foundation for a multi-tenant RAG document intelligence platform.
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi==0.165.2",
+    "boto3==1.44.20",
     "httpx==0.29.0",
     "psycopg[binary]==3.3.9",
     "pydantic-settings==2.16.4",
@@ -16,6 +17,7 @@ dependencies = [
 dev = [
     "alembic==1.20.1",
     "mypy==2.4.1",
+    "moto[s3]==5.2.6",
     "pytest==9.2.0",
     "pytest-asyncio==1.5.0",
     "ruff==0.17.6",
@@ -47,4 +49,5 @@ markers = [
     "unit: tests without external services",
     "db: tests requiring local PostgreSQL",
     "neon: tests requiring the Neon dev branch",
+    "oci: tests requiring a configured development OCI bucket",
 ]

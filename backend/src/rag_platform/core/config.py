@@ -8,6 +8,7 @@ from sqlalchemy.engine import make_url
 
 Environment = Literal["local", "test", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
+BlobStoreKind = Literal["local", "oci"]
 
 
 class Settings(BaseSettings):
@@ -42,6 +43,21 @@ class Settings(BaseSettings):
     session_rate_limit_per_minute: int = 120
     trusted_proxy_cidrs: str = ""
     worker_wake_address: str | None = None
+    blob_store: BlobStoreKind = "local"
+    blob_local_root: str = ".data/blobs"
+    oci_s3_endpoint: str | None = None
+    oci_s3_region: str | None = None
+    oci_s3_bucket: str | None = None
+    oci_s3_access_key: SecretStr | None = None
+    oci_s3_secret_key: SecretStr | None = None
+    registered_upload_bytes_limit: int = 20 * 1024 * 1024
+    workspace_document_limit: int = 50
+    workspace_stored_bytes_limit: int = 300 * 1024 * 1024
+    user_uploads_per_day: int = 25
+    global_upload_bytes_per_day: int = 1024 * 1024 * 1024
+    upload_rate_limit_per_minute: int = 10
+    blob_orphan_grace_seconds: int = 24 * 60 * 60
+    blob_reconcile_delete_ceiling: int = 100
 
     @field_validator(
         "database_pool_size",
@@ -76,6 +92,14 @@ class Settings(BaseSettings):
         "auth_rate_limit_per_minute",
         "api_rate_limit_per_minute",
         "session_rate_limit_per_minute",
+        "registered_upload_bytes_limit",
+        "workspace_document_limit",
+        "workspace_stored_bytes_limit",
+        "user_uploads_per_day",
+        "global_upload_bytes_per_day",
+        "upload_rate_limit_per_minute",
+        "blob_orphan_grace_seconds",
+        "blob_reconcile_delete_ceiling",
     )
     @classmethod
     def positive_auth_setting(cls, value: int) -> int:
@@ -127,6 +151,22 @@ class Settings(BaseSettings):
             raise ValueError("Production requires at least one configured OAuth provider.")
         if self.environment == "production" and not self.public_base_url.startswith("https://"):
             raise ValueError("PUBLIC_BASE_URL must use HTTPS in production.")
+        if self.environment == "production" and self.blob_store != "oci":
+            raise ValueError("Production requires BLOB_STORE=oci.")
+        if self.blob_store == "oci":
+            if (
+                not self.oci_s3_endpoint
+                or not self.oci_s3_region
+                or not self.oci_s3_bucket
+                or self.oci_s3_access_key is None
+                or not self.oci_s3_access_key.get_secret_value()
+                or self.oci_s3_secret_key is None
+                or not self.oci_s3_secret_key.get_secret_value()
+            ):
+                raise ValueError("OCI blob storage settings are incomplete.")
+            endpoint = self.oci_s3_endpoint or ""
+            if self.environment not in ("local", "test") and not endpoint.startswith("https://"):
+                raise ValueError("OCI_S3_ENDPOINT must use HTTPS outside local and test.")
         return self
 
     @property
@@ -163,6 +203,15 @@ class WorkerSettings(BaseSettings):
     worker_heartbeat_seconds: int = 30
     worker_sweep_seconds: int = 3600
     worker_maintenance_seconds: int = 3600
+    blob_store: BlobStoreKind = "local"
+    blob_local_root: str = ".data/blobs"
+    oci_s3_endpoint: str | None = None
+    oci_s3_region: str | None = None
+    oci_s3_bucket: str | None = None
+    oci_s3_access_key: SecretStr | None = None
+    oci_s3_secret_key: SecretStr | None = None
+    blob_orphan_grace_seconds: int = 24 * 60 * 60
+    blob_reconcile_delete_ceiling: int = 100
 
     @field_validator(
         "worker_wake_port",
@@ -194,4 +243,20 @@ class WorkerSettings(BaseSettings):
                 sslmode = sslmode[0]
             if sslmode not in {"require", "verify-ca", "verify-full"}:
                 raise ValueError("WORKER_DATABASE_URL requires a secure sslmode.")
+        if self.environment == "production" and self.blob_store != "oci":
+            raise ValueError("Production requires BLOB_STORE=oci.")
+        if self.blob_store == "oci":
+            if (
+                not self.oci_s3_endpoint
+                or not self.oci_s3_region
+                or not self.oci_s3_bucket
+                or self.oci_s3_access_key is None
+                or not self.oci_s3_access_key.get_secret_value()
+                or self.oci_s3_secret_key is None
+                or not self.oci_s3_secret_key.get_secret_value()
+            ):
+                raise ValueError("OCI blob storage settings are incomplete.")
+            endpoint = self.oci_s3_endpoint or ""
+            if self.environment not in ("local", "test") and not endpoint.startswith("https://"):
+                raise ValueError("OCI_S3_ENDPOINT must use HTTPS outside local and test.")
         return self

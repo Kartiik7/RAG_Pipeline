@@ -83,6 +83,12 @@ def test_auth_settings_validate_provider_and_public_origin(
         google_client_id="google-client",
         google_client_secret=SecretStr("test-provider-secret"),
         trusted_proxy_cidrs="10.0.0.0/8, 2001:db8::/32",
+        blob_store="oci",
+        oci_s3_endpoint="https://namespace.compat.objectstorage.ap-singapore-1.oraclecloud.com",
+        oci_s3_region="ap-singapore-1",
+        oci_s3_bucket="test-bucket",
+        oci_s3_access_key=SecretStr("test-access"),
+        oci_s3_secret_key=SecretStr("test-secret"),
     )
     assert configured.public_base_url == "https://app.example"
     assert configured.enabled_providers == ("google",)
@@ -384,6 +390,12 @@ async def test_production_disables_docs_and_openapi() -> None:
                 public_base_url="https://app.example",
                 google_client_id="google-client",
                 google_client_secret=SecretStr("test-provider-secret"),
+                blob_store="oci",
+                oci_s3_endpoint="https://namespace.compat.objectstorage.ap-singapore-1.oraclecloud.com",
+                oci_s3_region="ap-singapore-1",
+                oci_s3_bucket="test-bucket",
+                oci_s3_access_key=SecretStr("test-access"),
+                oci_s3_secret_key=SecretStr("test-secret"),
             )
         )
     )

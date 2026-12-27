@@ -15,4 +15,5 @@ dist/
 *.egg-info/
 
 data/
+.data/
 volumes/

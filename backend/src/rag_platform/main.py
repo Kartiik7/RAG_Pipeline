@@ -13,6 +13,7 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from rag_platform.api.auth import create_auth_router
+from rag_platform.api.documents import DeletePayload, create_document_router
 from rag_platform.api.routes import create_api_router
 from rag_platform.core.config import Settings
 from rag_platform.core.database_logging import log_database_failure
@@ -24,6 +25,8 @@ from rag_platform.core.request_context import (
     request_id_var,
 )
 from rag_platform.db.engine import create_database_engine
+from rag_platform.jobs.registry import JobDefinition, JobRegistry
+from rag_platform.storage import create_blob_store
 
 logger = logging.getLogger("rag_platform.database")
 
@@ -77,6 +80,9 @@ def create_app(
 ) -> FastAPI:
     configure_logging(settings.log_level)
     engine = create_database_engine(settings)
+    blob_store = create_blob_store(settings)
+    job_registry = JobRegistry()
+    job_registry.register("document.delete", JobDefinition(DeletePayload, timeout_seconds=120))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -100,6 +106,8 @@ def create_app(
     )
     app.state.settings = settings
     app.state.engine = engine
+    app.state.blob_store = blob_store
+    app.state.job_registry = job_registry
     limiter = SlidingWindowLimiter()
     app.state.limiter = limiter
     app.add_middleware(
@@ -110,6 +118,7 @@ def create_app(
     )
     app.add_middleware(RequestContextMiddleware)
     app.include_router(create_api_router(settings, engine))
+    app.include_router(create_document_router(settings, engine, blob_store, job_registry))
     app.include_router(create_auth_router(settings, engine, limiter, provider_transport))
 
     @app.exception_handler(ApiError)

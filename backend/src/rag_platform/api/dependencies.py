@@ -139,19 +139,20 @@ async def consume_quota(
     name: str,
     limit: int,
     *,
+    amount: int = 1,
     today: date | None = None,
 ) -> bool:
-    if limit < 1:
-        raise ValueError("Quota limit must be positive.")
+    if limit < 1 or amount < 1:
+        raise ValueError("Quota limit and amount must be positive.")
     window = today or datetime.now(UTC).date()
     async with system_transaction(engine) as conn:
         result = await conn.execute(
             """INSERT INTO quota_usage(subject,quota_name,window_start,count)
-               VALUES (:subject,:name,:window,1)
+               SELECT :subject,:name,:window,:amount WHERE :amount <= :limit
                ON CONFLICT(subject,quota_name,window_start) DO UPDATE
-               SET count=quota_usage.count+1 WHERE quota_usage.count < :limit
+               SET count=quota_usage.count+:amount WHERE quota_usage.count+:amount <= :limit
                RETURNING count""",
-            {"subject": subject, "name": name, "window": window, "limit": limit},
+            {"subject": subject, "name": name, "window": window, "limit": limit, "amount": amount},
         )
         return result.scalar_one_or_none() is not None
 

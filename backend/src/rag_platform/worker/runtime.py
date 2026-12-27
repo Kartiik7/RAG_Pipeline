@@ -34,6 +34,7 @@ from rag_platform.jobs.registry import (
     UnknownJobType,
 )
 from rag_platform.jobs.wake import WAKE_BYTE
+from rag_platform.storage.base import BlobStore
 
 logger = logging.getLogger("rag_platform.worker")
 
@@ -91,17 +92,20 @@ class WorkerRuntime:
         *,
         registry: JobRegistry = DEFAULT_REGISTRY,
         clock: Callable[[], datetime] = utc_now,
+        blob_store: BlobStore | None = None,
     ) -> None:
         self.settings = settings
         self.engine = engine
         self.registry = registry
         self.clock = clock
+        self.blob_store = blob_store
         self.lease_owner = uuid4().hex
         self.stop_event = asyncio.Event()
         self.wake_event = asyncio.Event()
         self._server: asyncio.AbstractServer | None = None
         self._active_job: Job | None = None
         self._active_handler: asyncio.Task[None] | None = None
+        self._last_blob_listing_sweep: datetime | None = None
 
     async def verify_role(self) -> None:
         async with system_transaction(self.engine) as connection:
@@ -166,6 +170,30 @@ class WorkerRuntime:
             )
             return
         logger.info("scheduled_purge_completed", extra={"expired_guests_purged": purged})
+        if self.blob_store is not None:
+            try:
+                from rag_platform.documents.reconcile import reconcile_blobs
+
+                listing_due = (
+                    self._last_blob_listing_sweep is None
+                    or self.clock() - self._last_blob_listing_sweep >= timedelta(days=7)
+                )
+                counts = await reconcile_blobs(
+                    self.engine,
+                    self.blob_store,
+                    now=self.clock(),
+                    grace_seconds=self.settings.blob_orphan_grace_seconds,
+                    deletion_ceiling=self.settings.blob_reconcile_delete_ceiling,
+                    listing_sweep=listing_due,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "blob_reconciliation_failed", extra={"exception_class": type(exc).__name__}
+                )
+            else:
+                if listing_due and not counts["report_only"] and not counts["ceiling_exceeded"]:
+                    self._last_blob_listing_sweep = self.clock()
+                logger.info("blob_reconciliation_completed", extra=counts)
 
     async def drain(self) -> None:
         while not self.stop_event.is_set():
