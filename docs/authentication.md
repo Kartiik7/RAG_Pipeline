@@ -16,7 +16,7 @@ The coarse API limit is 300 requests/minute/IP, excluding `/api/livez`; auth end
 
 `purge_expired(engine, now, batch_size)` deletes expired sessions and OAuth flows, quota rows older than seven days, and expired guest users with their workspaces. It is implemented for the future worker but is not scheduled in this phase. Later tenant tables must cascade from `workspaces`; later phases clean associated files and index entries.
 
-To create the empty shared demo workspace locally as `rag_app`, configure the runtime `DATABASE_URL` and run `uv run --project backend python scripts/seed_demo_workspace.py` from the repository root. The fixed workspace UUID is `f2f087d5-3460-45dd-a1fd-04f6d8da12a2`; the script adds no documents.
+To create the empty shared demo workspace locally as `rag_app`, set `DATABASE_URL` in the root `.env` (the script also reads `.env.local` overrides) and run `uv run --project backend python scripts/seed_demo_workspace.py` from the repository root. The fixed workspace UUID is `f2f087d5-3460-45dd-a1fd-04f6d8da12a2`; the script adds no documents.
 
 Signing in while a guest session is present issues a new registered session and leaves the guest workspace to expire; guest data is not linked or transferred.
 
