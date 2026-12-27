@@ -14,7 +14,8 @@ async def seed() -> None:
     from rag_platform.db.engine import create_database_engine
     from rag_platform.db.transactions import tenant_transaction
 
-    settings = Settings()
+    repo_root = Path(__file__).resolve().parents[1]
+    settings = Settings(_env_file=(repo_root / ".env", repo_root / ".env.local"))
     engine = create_database_engine(settings)
     if engine is None:
         raise RuntimeError("DATABASE_URL is required.")
