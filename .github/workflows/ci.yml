@@ -120,16 +120,41 @@ jobs:
         with:
           version: "0.13.0"
           enable-cache: true
-      - run: uv sync --locked
+      - run: uv sync --locked --group worker
+      - name: Enforce Python lock source and CPU package policy
+        run: python ../scripts/check_uv_lock.py
       - run: uv run ruff check src tests
       - run: uv run ruff format --check src tests
       - run: uv run mypy src tests
-      - run: uv run pytest
+      - run: uv run pytest -m "not ingest"
 
-  image:
-    name: Multi-architecture image
+  ingestion-tests:
+    name: Ingestion isolated-process tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.0"
+          enable-cache: true
+      - run: uv sync --locked --group worker
+      - run: uv run pytest -m ingest
+
+  image:
+    name: ${{ matrix.target }} image
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [api, worker]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -138,11 +163,12 @@ jobs:
         with:
           context: ./backend
           file: ./backend/Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+          target: ${{ matrix.target }}
           push: false
           tags: rag-platform:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=rag-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=rag-${{ matrix.target }}
 
   secrets:
     name: Full-history secret scan

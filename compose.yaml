@@ -37,6 +37,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+      target: api
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-local}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
@@ -97,6 +98,7 @@ services:
     build:
       context: ./backend
       dockerfile: Dockerfile
+      target: worker
     command: ["python", "-m", "rag_platform.worker"]
     environment:
       ENVIRONMENT: ${ENVIRONMENT:-local}
@@ -108,6 +110,17 @@ services:
       WORKER_HEARTBEAT_SECONDS: ${WORKER_HEARTBEAT_SECONDS:-30}
       WORKER_SWEEP_SECONDS: ${WORKER_SWEEP_SECONDS:-3600}
       WORKER_MAINTENANCE_SECONDS: ${WORKER_MAINTENANCE_SECONDS:-3600}
+      GUEST_UPLOAD_PAGES_LIMIT: ${GUEST_UPLOAD_PAGES_LIMIT:-30}
+      INGEST_MAX_PAGES: ${INGEST_MAX_PAGES:-100}
+      INGEST_PARSE_TIMEOUT_SECONDS: ${INGEST_PARSE_TIMEOUT_SECONDS:-300}
+      INGEST_NUM_THREADS: ${INGEST_NUM_THREADS:-2}
+      CHUNK_MAX_TOKENS: ${CHUNK_MAX_TOKENS:-400}
+      CHUNK_TOKENIZER: ${CHUNK_TOKENIZER:-BAAI/bge-small-en-v1.5}
+      CHUNK_TOKENIZER_REVISION: ${CHUNK_TOKENIZER_REVISION:-5c38ec7c405ec4b44b94cc5a9bb96e735b38267a}
+      CHUNK_TOKENIZER_PATH: /opt/models/tokenizer
+      DOCLING_ARTIFACTS_PATH: /opt/models/docling
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
       BLOB_STORE: ${BLOB_STORE:-local}
       BLOB_LOCAL_ROOT: /home/app/blobs
       OCI_S3_ENDPOINT: ${OCI_S3_ENDPOINT:-}
@@ -119,6 +132,11 @@ services:
       BLOB_RECONCILE_DELETE_CEILING: ${BLOB_RECONCILE_DELETE_CEILING:-100}
     volumes:
       - blob_data:/home/app
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=256m
+    cpus: 2.0
+    mem_limit: 6g
     expose:
       - "8765"
     depends_on:
