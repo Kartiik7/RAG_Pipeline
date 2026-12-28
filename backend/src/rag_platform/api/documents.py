@@ -29,6 +29,7 @@ from rag_platform.core.config import Settings
 from rag_platform.core.errors import ApiError
 from rag_platform.core.limiting import SlidingWindowLimiter, enforce_limit
 from rag_platform.db.transactions import system_transaction, tenant_transaction
+from rag_platform.ingestion.contracts import IngestPayload
 from rag_platform.jobs.enqueue import enqueue_job
 from rag_platform.jobs.registry import JobRegistry
 from rag_platform.jobs.wake import wake_worker
@@ -293,6 +294,14 @@ def create_document_router(
                         .mappings()
                         .one()
                     )
+                    await enqueue_job(
+                        conn,
+                        tenant.tenant_id,
+                        "document.ingest",
+                        IngestPayload(document_id=document_id, version_id=version["id"]),
+                        dedupe_key=str(version["id"]),
+                        registry=registry,
+                    )
                 async with system_transaction(db) as conn:
                     await conn.execute(
                         "UPDATE stored_blobs SET version_id=:version WHERE storage_key=:key",
@@ -305,6 +314,7 @@ def create_document_router(
                     except Exception:
                         logger.warning("document_blob_cleanup_failed")
                 raise
+            await wake_worker(settings.worker_wake_address)
             logger.info(
                 "document_version_uploaded",
                 extra={

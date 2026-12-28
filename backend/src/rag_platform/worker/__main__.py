@@ -8,6 +8,7 @@ from rag_platform.core.config import WorkerSettings
 from rag_platform.core.request_context import configure_logging
 from rag_platform.db.engine import create_worker_engine
 from rag_platform.documents.worker import register_document_jobs
+from rag_platform.ingestion.worker import register_ingestion_job
 from rag_platform.jobs.registry import JobRegistry
 from rag_platform.storage import create_blob_store
 from rag_platform.worker.runtime import WorkerRuntime
@@ -26,6 +27,7 @@ async def run_worker(settings: WorkerSettings) -> None:
     blob_store = create_blob_store(settings)
     registry = JobRegistry()
     register_document_jobs(registry, blob_store)
+    register_ingestion_job(registry, blob_store, settings)
     worker = WorkerRuntime(settings, engine, registry=registry, blob_store=blob_store)
     await worker.run()
 

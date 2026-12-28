@@ -9,8 +9,28 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from rag_platform.db.transactions import TenantConnection, tenant_transaction
 
-PERMANENT_ERROR_CODES = frozenset({"unknown_job_type", "invalid_payload", "permanent_error"})
-TRANSIENT_ERROR_CODES = frozenset({"transient_error", "timeout", "unexpected_error"})
+PERMANENT_ERROR_CODES = frozenset(
+    {
+        "unknown_job_type",
+        "invalid_payload",
+        "permanent_error",
+        "encrypted",
+        "corrupt_pdf",
+        "no_text_layer",
+        "too_many_pages",
+        "empty_content",
+    }
+)
+TRANSIENT_ERROR_CODES = frozenset(
+    {
+        "transient_error",
+        "timeout",
+        "unexpected_error",
+        "parse_timeout",
+        "parse_failed",
+        "resource_limit",
+    }
+)
 
 
 class UnknownJobType(ValueError):
@@ -92,5 +112,5 @@ class JobRegistry:
             raise InvalidJobPayload() from exc
 
 
-# Production has no job handlers in Phase 5. Later phases register their own types.
+# Job handlers are registered by the API and worker entry points.
 DEFAULT_REGISTRY = JobRegistry()
