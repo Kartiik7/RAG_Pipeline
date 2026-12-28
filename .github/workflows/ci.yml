@@ -57,11 +57,12 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:17.11-bookworm@sha256:665dc7b37ac52a17e298511414c21d23ffa4e6a6ef6225b3e5d59c7afb35e994
+        image: postgres:18.7-bookworm@sha256:d010eedf02d9fddccef1645e12d6ea4154b2b412606e130bc2149740613fcbc0
         env:
           POSTGRES_DB: rag_platform
           POSTGRES_USER: rag_platform
           POSTGRES_HOST_AUTH_METHOD: trust
+          PGDATA: /var/lib/postgresql/18/docker
         ports:
           - 5432:5432
         options: >-

@@ -102,7 +102,9 @@ docker compose --profile app up -d --build api
 docker compose down
 ```
 
-The default stack starts PostgreSQL 17.11 and Qdrant 1.20.4; both ports bind to `127.0.0.1`. The API container is opt-in under the `app` profile.
+The default stack starts PostgreSQL 18.7 and Qdrant 1.20.4; both ports bind to `127.0.0.1`. The API container is opt-in under the `app` profile. PostgreSQL is pinned to the official `18.7-bookworm` image digest. PostgreSQL 18 stores its cluster under `/var/lib/postgresql/18/docker`; Compose sets `PGDATA` there and mounts the named volume at `/var/lib/postgresql`.
+
+When switching the local database from PostgreSQL 17 to 18, run `docker compose down` (without `-v`) before recreating the stack. The new `postgres18_data` volume starts empty, while the old PostgreSQL 17 volume remains untouched. Provision the database roles, run migrations, and rerun the database tests. Delete the old volume manually only when its data is no longer needed; check its exact name with `docker volume ls` first. Avoid `docker compose down -v` because it also removes the Qdrant data volume.
 
 The `app` profile also starts the separate durable-job worker. Its wake listener is exposed only on the Compose network, never published to the host. API and worker share the `blob_data` volume. Local filesystem storage is the default; production requires OCI. For local processes, set `PYTHONPATH=src`, then start the worker from `backend` with `uv run --env-file ../.env python -m rag_platform.worker`; use the same absolute `BLOB_LOCAL_ROOT` for API and worker, and set `WORKER_WAKE_ADDRESS=127.0.0.1:8765` for prompt local deletion. See [`worker.md`](worker.md) and [`documents.md`](documents.md).
 

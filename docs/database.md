@@ -69,6 +69,12 @@ For `UPDATE`, put the same predicate in both `USING` and `WITH CHECK`; for `DELE
 
 ## Local provisioning and migration
 
+The local Compose stack and CI use PostgreSQL 18.7 (`postgres:18.7-bookworm`, pinned by digest). The official PostgreSQL 18 image uses `PGDATA=/var/lib/postgresql/18/docker`; mount the persistent volume at `/var/lib/postgresql`, not `/var/lib/postgresql/data`.
+
+When moving the local Compose stack from PostgreSQL 17 to 18, run `docker compose down` (without `-v`) and recreate the stack. PostgreSQL 18 uses a new `postgres18_data` volume, leaving the old PostgreSQL 17 volume untouched. Provision the database roles, run migrations, and rerun the database tests.
+
+The old PostgreSQL 17 volume can be deleted manually once its data is no longer needed. First run `docker volume ls` to identify its exact name, then use `docker volume rm [exact_old_volume_name]`. Do not use `docker compose down -v`, as it also deletes the Qdrant volume.
+
 1. Copy `.env.example` to `.env` and set local random values. Set `DATABASE_ADMIN_URL` to the Compose owner directly and `DATABASE_URL` to `rag_app` on `127.0.0.1:5432`. Keep both out of chat and version control.
 2. Start PostgreSQL with `docker compose up -d postgres`.
 3. In PowerShell at the repository root, load only the database settings into the current process without printing them:
