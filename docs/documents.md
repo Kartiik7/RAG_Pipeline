@@ -1,6 +1,6 @@
 # Documents and original-file lifecycle (Phase 6)
 
-This phase stores English text-based PDF originals and document metadata. Uploaded versions remain `pending`; parsing, page checks, ingestion and activation are later work. There is no multipart transport and no public or presigned file URL.
+This phase stores English text-based PDF originals and document metadata. Uploaded versions begin as `pending`; Phase 7 parses and chunks them asynchronously, while activation remains later work. There is no multipart transport and no public or presigned file URL.
 
 ## API contract
 
@@ -43,7 +43,7 @@ Oracle documents path-style endpoint configuration and S3 compatibility [here](h
 
 ## Phase 7 and Phase 8 hooks
 
-Phase 7 should enqueue ingestion only after the document/version transaction succeeds, at the post-commit point in the upload path where the blob registry has been linked. It must also catch up `document_versions.status='pending'` rows so a process interruption between commit and wake cannot strand versions. Phase 8 extends the existing `document.delete` handler before the final version/document deletes to remove chunks and index entries.
+Phase 7 enqueues `document.ingest` in the same tenant transaction that creates each document version, then wakes the worker after commit. A catch-up scan for pending versions is deliberately not built: it would require a cross-tenant read that row-level security forbids. Stuck or legacy versions are handled by the operator command `scripts/reingest_version.py` and the Phase 7 ingestion runbook. Phase 8 extends the existing `document.delete` handler before the final version/document deletes to remove chunks and index entries.
 
 ## Windows local smoke check
 
