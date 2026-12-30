@@ -88,6 +88,16 @@ uv run --locked --env-file ../.env pytest -m db -rs -p no:cacheprovider
 
 The worker needs the same healthy local Postgres and an applied schema as the API. Confirm `WORKER_DATABASE_URL` uses `rag_worker`, points at `127.0.0.1:5432`, and matches `RAG_WORKER_PASSWORD`. Do not point it at the owner/admin URL. Start the worker only after the database checks above pass. Its log should name the exception class; check Postgres connectivity and worker role provisioning before treating it as an ingestion-code failure.
 
+## Pytest cannot access its default Windows temp directory
+
+If pytest reports `PermissionError: [WinError 5]` for `AppData\Local\Temp\pytest-of-<user>`, point pytest at a fresh temp directory inside `backend`:
+
+```powershell
+uv run --locked --env-file ../.env pytest -m ingest -rs -p no:cacheprovider --basetemp .pytest-tmp-phase7
+```
+
+Use a new, unused directory name each run. Pytest recreates its `--basetemp` directory. The `tmp_path` test fixtures and synthetic PDFs stay under that directory.
+
 ## CPU wheel build hangs or Docker build fails at PyTorch
 
 First make sure Docker itself is reachable; a missing engine pipe means the build did not start and says nothing about Docker DNS. Keep the configured CPU index. To compare host reachability, use the exact wheel URL recorded in `uv.lock` and request it twice; record HTTP status, DNS/connect/total timing, and byte count. Check whether proxy variables are set without printing their values. Do not switch indexes to work around a network failure.
