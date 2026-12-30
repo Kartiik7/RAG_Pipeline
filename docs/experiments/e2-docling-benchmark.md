@@ -29,9 +29,13 @@ Native Windows run, pinned local Docling artifacts, `INGEST_NUM_THREADS=2`, 300 
 
 All 10 fixture roles ran with both profiles. The repeated-furniture-only fixture contains no body text, so Docling correctly returned `empty_content`; a separate real-Docling test includes unique body text and checks that repeated furniture is removed.
 
-## Container benchmark limitation
+## Container build and benchmark status
 
-The worker container could not be built or benchmarked on this host. Two `docker compose build worker --progress=plain` attempts failed before build startup with `failed to connect to the Docker API at npipe:////./pipe/dockerDesktopLinuxEngine ... The system cannot find the file specified.` Docker Desktop's engine pipe/service was absent, so these attempts do not establish a Docker DNS, network, or proxy failure. The host has no `HTTP_PROXY`, `HTTPS_PROXY`, or `ALL_PROXY` set. Two host GETs of the exact locked PyTorch CPU wheel URL returned HTTP 200 and 209,530,490 bytes; DNS times were 0.040300s and 0.049984s, and total times were 38.174572s and 23.772469s. No alternate index was used. The requested worker run at 2 CPUs and 6 GB and amd64/arm64 image sizes remain unmeasured until Docker is available.
+The worker image builds for Linux amd64 after changing the model-download build step to invoke `/opt/venv/bin/python` (the locked environment). The build downloaded and installed `torch==2.15.0+cpu`; the image size reported by Docker is 4,106,007,978 bytes (about 3.82 GiB). The first build after Docker became available failed after the wheel download with `ModuleNotFoundError: No module named 'docling'`, because the script used system Python. The corrected build completed. Earlier attempts before Docker Desktop was available failed at the missing Docker engine pipe, before any build step. Host GETs of the exact locked x86-64 CPU wheel returned HTTP 200 twice, 209,530,490 bytes each; DNS times were 0.040300s and 0.049984s, total times 38.174572s and 23.772469s. No alternate index was used.
+
+The Linux Arm64 Compose build resolved the pinned PyPI wheels, including the 483,664,949-byte `torch==2.15.0` wheel, but failed while importing Torch in the model-download script: `libcudart.so.13` and `libcublasLt.so.*` were not available. This does not satisfy the requirement that the PyPI Arm64 wheel be CPU-only and usable without NVIDIA packages. The lock still has no `nvidia-*` or `triton` packages. No alternate index or added packages were used. The Arm64 image size is therefore unmeasured. This needs a dependency/platform decision before an Arm64 worker image can be built.
+
+The worker container benchmark at 2 CPUs and 6 GB has not run. Native results are in the table above; do not treat them as container measurements.
 
 ## Timeout and page-limit consistency
 

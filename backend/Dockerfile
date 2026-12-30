@@ -15,7 +15,7 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv
 RUN uv sync --locked --no-dev --group worker --no-install-project --compile-bytecode
 COPY src ./src
 COPY scripts ./scripts
-RUN python scripts/download_ingestion_models.py
+RUN /opt/venv/bin/python scripts/download_ingestion_models.py
 
 FROM ${PYTHON_IMAGE} AS runtime-base
 ENV PATH="/opt/venv/bin:${PATH}" \

@@ -92,6 +92,10 @@ The worker needs the same healthy local Postgres and an applied schema as the AP
 
 First make sure Docker itself is reachable; a missing engine pipe means the build did not start and says nothing about Docker DNS. Keep the configured CPU index. To compare host reachability, use the exact wheel URL recorded in `uv.lock` and request it twice; record HTTP status, DNS/connect/total timing, and byte count. Check whether proxy variables are set without printing their values. Do not switch indexes to work around a network failure.
 
+If the worker build installs dependencies and then fails with `ModuleNotFoundError: No module named 'docling'` while baking model artifacts, check that the script uses the worker builder environment at `/opt/venv/bin/python`. The system Python in the builder does not contain the locked worker dependencies.
+
+If an Arm64 worker build resolves `torch` from PyPI but importing it reports missing `libcudart.so` or `libcublasLt.so`, the resolved wheel is not functioning as a CPU-only build in that environment. Keep the lock and index unchanged while diagnosing it. Do not add NVIDIA runtime packages or switch indexes without an approved dependency decision; see the current [benchmark report](experiments/e2-docling-benchmark.md).
+
 ## Phase 7 verification sequence
 
 After the database is healthy and provisioned, from `backend`:
