@@ -69,6 +69,42 @@ def test_worker_settings_rejects_insecure_nonlocal_database_url() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "qdrant_url",
+    [
+        "ftp://qdrant.example",
+        "http://user:password@qdrant.example:6333",
+        "http://qdrant.example:6333/?token=secret",
+    ],
+)
+def test_worker_settings_rejects_invalid_qdrant_url(qdrant_url: str) -> None:
+    with pytest.raises(ValueError, match="QDRANT_URL"):
+        _settings(qdrant_url=qdrant_url)
+
+
+def test_worker_settings_requires_https_qdrant_outside_local_and_test() -> None:
+    with pytest.raises(ValueError, match="QDRANT_URL must use HTTPS"):
+        WorkerSettings(
+            environment="production",
+            worker_database_url=SecretStr(
+                "postgresql+psycopg://rag_worker:private@db.example/app?sslmode=require"
+            ),
+            qdrant_url="http://qdrant.example:6333",
+            qdrant_api_key=SecretStr("private-qdrant-key"),
+            blob_store="oci",
+            oci_s3_endpoint="https://objects.example",
+            oci_s3_region="test-region-1",
+            oci_s3_bucket="test-bucket",
+            oci_s3_access_key=SecretStr("test-access-key"),
+            oci_s3_secret_key=SecretStr("test-secret-key"),
+        )
+
+
+def test_worker_settings_rejects_nonpositive_embedding_batch() -> None:
+    with pytest.raises(ValueError, match="Worker settings must be positive"):
+        _settings(embedding_batch_size=0)
+
+
 def test_worker_event_loop_factory_uses_selector_on_windows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

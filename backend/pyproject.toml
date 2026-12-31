@@ -16,7 +16,9 @@ dependencies = [
 [dependency-groups]
 worker = [
     "docling==2.147.0",
+    "fastembed==0.10.0",
     "pypdf==7.2.0",
+    "qdrant-client==1.20.1",
     "torch==2.10.0",
     "torchvision==0.25.0",
 ]
@@ -33,7 +35,7 @@ dev = [
 
 [tool.uv]
 package = false
-exclude-newer = "2026-12-08T00:00:00Z"
+exclude-newer = "2026-12-17T00:00:00Z"
 # Torch 2.11+ PyPI aarch64 wheels link CUDA runtimes; retain the matched 2.10 line until a verified CPU-only aarch64 source exists.
 exclude-dependencies = [
     { package = { name = "torch", version = "2.10.0" }, dependencies = [
