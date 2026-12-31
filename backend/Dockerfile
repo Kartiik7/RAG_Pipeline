@@ -39,6 +39,7 @@ CMD ["uvicorn", "--factory", "--app-dir", "/app/src", "rag_platform.main:create_
 FROM runtime-base AS worker
 ENV HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1 \
+    PYTHONPATH=/app/src \
     DOCLING_ARTIFACTS_PATH=/opt/models/docling \
     CHUNK_TOKENIZER_PATH=/opt/models/tokenizer \
     TMP=/tmp/rag-ingestion \

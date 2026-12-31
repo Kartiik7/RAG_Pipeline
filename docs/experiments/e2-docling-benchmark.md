@@ -31,15 +31,44 @@ All 10 fixture roles ran with both profiles. The repeated-furniture-only fixture
 
 ## Container build and benchmark status
 
-The worker image builds for Linux amd64 after changing the model-download build step to invoke `/opt/venv/bin/python` (the locked environment). The build downloaded and installed `torch==2.15.0+cpu`; the image size reported by Docker is 4,106,007,978 bytes (about 3.82 GiB). The first build after Docker became available failed after the wheel download with `ModuleNotFoundError: No module named 'docling'`, because the script used system Python. The corrected build completed. Earlier attempts before Docker Desktop was available failed at the missing Docker engine pipe, before any build step. Host GETs of the exact locked x86-64 CPU wheel returned HTTP 200 twice, 209,530,490 bytes each; DNS times were 0.040300s and 0.049984s, total times 38.174572s and 23.772469s. No alternate index was used.
+The worker image builds for Linux amd64 after changing the model-download build step to invoke `/opt/venv/bin/python` (the locked environment) and setting `PYTHONPATH=/app/src` in the worker runtime. It includes `pypdf`, which the isolated child needs for PDF prechecks. The build downloaded and installed `torch==2.15.0+cpu`; the final image size reported by Docker is 4,111,578,763 bytes (about 3.83 GiB). The first build after Docker became available failed after the wheel download with `ModuleNotFoundError: No module named 'docling'`, because the script used system Python. The corrected build completed. Earlier attempts before Docker Desktop was available failed at the missing Docker engine pipe, before any build step. Host GETs of the exact locked x86-64 CPU wheel returned HTTP 200 twice, 209,530,490 bytes each; DNS times were 0.040300s and 0.049984s, total times 38.174572s and 23.772469s. No alternate index was used.
 
-The Linux Arm64 Compose build resolved the pinned PyPI wheels, including the 483,664,949-byte `torch==2.15.0` wheel, but failed while importing Torch in the model-download script: `libcudart.so.13` and `libcublasLt.so.*` were not available. This does not satisfy the requirement that the PyPI Arm64 wheel be CPU-only and usable without NVIDIA packages. The lock still has no `nvidia-*` or `triton` packages. No alternate index or added packages were used. The Arm64 image size is therefore unmeasured. This needs a dependency/platform decision before an Arm64 worker image can be built.
+The Linux Arm64 Compose build resolved the pinned PyPI wheels, including the 483,664,949-byte `torch==2.15.0` wheel, but failed while importing Torch in the model-download script: `libcudart.so.13` and `libcublasLt.so.*` were not available. The official PyTorch CPU index currently lists Linux aarch64 Torch wheels only through 2.0.1 (published on PyPI on 2023-05-08); that release has no CPython 3.12 aarch64 wheel. The paired torchvision aarch64 releases on the index stop at 0.17.0. Docling's pinned `docling-ibm-models==4.0.5` requires `torch>=2.2.2,<3.0.0`. Therefore no available CPU-index aarch64 Torch wheel meets Docling's current requirement. This does not satisfy the requested CPU-only Arm64 build. The lock still has no `nvidia-*` or `triton` packages. No alternate index or CUDA packages were used. The Arm64 image size is unmeasured, and CI import checks for both architectures cannot pass until a compatible package set exists. The current lock-policy check verifies x86-64 CPU wheels and the presence of PyPI aarch64 artifacts; it does not prove those PyPI artifacts are CPU-only.
+
+### Linux amd64 worker container benchmark
+
+All fixtures ran under the same worker image with a 2 CPU / 6 GB container limit, 2 parser threads, 300-second timeout, and 100-page cap. Memory is peak MiB; token statistics are min / median / p95 / max / mean. The `headers-footers` standard profile retained one 18-token chunk on Linux, while light returned `empty_content`; native Windows returned `empty_content` for both profiles.
+
+| Fixture | Profile | Result/pages | Seconds (s/page) | Peak MiB | Chunks | Tokens min/median/p95/max/mean |
+|---|---|---:|---:|---:|---:|---|
+| corrupt PDF | standard | corrupt_pdf / 0 | 6.83 | — | 0 | — |
+| corrupt PDF | light | corrupt_pdf / 0 | 4.77 | — | 0 | — |
+| encrypted PDF | standard | encrypted / 0 | 4.55 | — | 0 | — |
+| encrypted PDF | light | encrypted / 0 | 4.52 | — | 0 | — |
+| repeated furniture | standard | ok / 4 | 15.77 (3.943) | 1293 | 1 | 18 / 18 / 18 / 18 / 18 |
+| repeated furniture | light | empty_content / 4 | 13.11 (3.278) | — | 0 | — |
+| 100-page document | standard | ok / 100 | 169.82 (1.698) | 2701 | 151 | 9 / 310 / 393 / 400 / 270.54 |
+| 100-page document | light | ok / 100 | 145.78 (1.458) | 1486 | 153 | 9 / 309 / 394 / 400 / 266.03 |
+| 50-page document | standard | ok / 50 | 113.49 (2.270) | 1959 | 200 | 9 / 68.5 / 312 / 398 / 101.96 |
+| 50-page document | light | ok / 50 | 78.73 (1.575) | 1177 | 230 | 9 / 56.5 / 245 / 398 / 88.38 |
+| non-PDF | standard | corrupt_pdf / 0 | 4.48 | — | 0 | — |
+| non-PDF | light | corrupt_pdf / 0 | 4.31 | — | 0 | — |
+| 105-page document | standard | too_many_pages / 105 | 4.68 (0.045) | — | 0 | — |
+| 105-page document | light | too_many_pages / 105 | 4.52 (0.043) | — | 0 | — |
+| scanned PDF | standard | no_text_layer / 1 | 4.36 (4.356) | — | 0 | — |
+| scanned PDF | light | no_text_layer / 1 | 4.38 (4.383) | — | 0 | — |
+| 25-page tables | standard | ok / 25 | 146.67 (5.867) | 1995 | 104 | 10 / 353.5 / 398 / 398 / 282.64 |
+| 25-page tables | light | ok / 25 | 42.87 (1.715) | 1260 | 69 | 10 / 240 / 399 / 400 / 232.61 |
+| two-column, 15 pages | standard | ok / 15 | 64.32 (4.288) | 1712 | 47 | 14 / 279 / 397 / 399 / 259.28 |
+| two-column, 15 pages | light | ok / 15 | 30.50 (2.033) | 1205 | 40 | 14 / 250 / 387 / 399 / 234.68 |
+
+The AMD64 image passed `python -c "import torch, docling; print(torch.__version__, torch.cuda.is_available())"` with output `2.15.0+cpu False`. A generated one-page PDF parsed offline as Docling with one page and one chunk. Image size: 4,111,578,763 bytes (3.83 GiB). The Arm64 build and import/parse checks remain blocked as described above.
 
 The worker container benchmark at 2 CPUs and 6 GB has not run. Native results are in the table above; do not treat them as container measurements.
 
 ## Timeout and page-limit consistency
 
-The 50-page document completed in 266.05 seconds with standard (5.321 s/page) and 260.24 seconds with light (5.205 s/page). Linear extrapolation from those successful runs gives at most 56 standard pages and 57 light pages within 300 seconds. These are estimates, not guarantees: both 100-page runs timed out, and the 25-page table document timed out with standard at 12.406 s/page while light completed. Content shape and profile affect throughput. The 100-page cap and 300-second timeout were left unchanged.
+On native Windows, the 50-page document completed in 266.05 seconds with standard (5.321 s/page) and 260.24 seconds with light (5.205 s/page). Linear extrapolation gives 56 standard pages and 57 light pages within 300 seconds, but both 100-page native runs timed out and the standard 25-page table document timed out at 12.406 s/page. In the amd64 worker container limited to 2 CPUs and 6 GB, both 100-page runs completed within the timeout: standard in 169.82 seconds (1.698 s/page) and light in 145.78 seconds (1.458 s/page). The 100-page cap is the maximum observed and configured number of pages for the container profile. Content shape and operating environment change throughput; the extrapolated native values are not guarantees. The 100-page cap and 300-second timeout were left unchanged.
 
 Options for a future decision:
 

@@ -95,7 +95,10 @@ def main() -> int:
         print("uv.lock policy violations:", file=sys.stderr)
         print("\n".join(f"- {error}" for error in errors), file=sys.stderr)
         return 1
-    print("uv.lock uses only PyPI and the explicit CPU index; CPU and PyPI Arm64 wheels verified.")
+    print(
+        "uv.lock uses only PyPI and the explicit CPU index; x86-64 CPU and PyPI aarch64 "
+        "wheel artifacts are present. The PyPI aarch64 runtime check is documented separately."
+    )
     return 0
 
 

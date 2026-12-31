@@ -16,6 +16,7 @@ dependencies = [
 [dependency-groups]
 worker = [
     "docling==2.147.0",
+    "pypdf==7.2.0",
     "torch==2.15.0",
     "torchvision==0.29.2",
 ]
