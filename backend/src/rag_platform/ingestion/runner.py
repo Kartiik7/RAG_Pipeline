@@ -30,8 +30,11 @@ class IngestionFailure(Exception):
 
 def _child_environment(settings: WorkerSettings, temp_dir: Path, page_limit: int) -> dict[str, str]:
     package_root = Path(__file__).resolve().parents[2]
+    interpreter_dir = str(Path(sys.executable).resolve().parent)
+    inherited_path = os.environ.get("PATH", "")
+    child_path = os.pathsep.join((interpreter_dir, inherited_path))
     env = {
-        "PATH": os.environ.get("PATH", ""),
+        "PATH": child_path,
         "PYTHONPATH": str(package_root),
         "HOME": str(temp_dir),
         "USERPROFILE": str(temp_dir),
@@ -55,6 +58,9 @@ def _child_environment(settings: WorkerSettings, temp_dir: Path, page_limit: int
     if settings.docling_artifacts_path:
         env["DOCLING_ARTIFACTS_PATH"] = settings.docling_artifacts_path
     if sys.platform == "win32":
+        # Torch/Transformers use getpass for cache paths; without USERNAME, getpass
+        # falls through to the Unix-only pwd module in this scrubbed environment.
+        env["USERNAME"] = "rag-worker"
         for name in ("SYSTEMROOT", "WINDIR"):
             value = os.environ.get(name)
             if value:

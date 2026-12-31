@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
 from pathlib import Path
 from uuid import uuid4
 
@@ -53,11 +55,14 @@ def test_child_environment_does_not_inherit_database_or_cloud_credentials(
     assert "DATABASE_URL" not in environment
     assert "WORKER_DATABASE_URL" not in environment
     assert "OCI_S3_SECRET_KEY" not in environment
+    assert str(Path(sys.executable).resolve().parent) in environment["PATH"].split(os.pathsep)
     assert environment["HOME"] == str(tmp_path)
     assert environment["USERPROFILE"] == str(tmp_path)
     assert environment["HF_HUB_OFFLINE"] == "1"
     assert environment["TRANSFORMERS_OFFLINE"] == "1"
     assert environment["INGEST_MAX_PAGES"] == "100"
+    if sys.platform == "win32":
+        assert environment["USERNAME"] == "rag-worker"
 
 
 def test_precheck_rejects_encrypted_and_corrupt_documents(tmp_path: Path) -> None:

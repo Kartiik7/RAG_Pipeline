@@ -8,19 +8,19 @@ The worker checks size and SHA-256 while copying the original to a private tempo
 
 ## CPU wheels and pinned packages
 
-The worker dependency group pins Docling and its parser stack. `torch` and `torchvision` are exact release pins; `docling-ibm-models` requires `torchvision` and Torch 2.2.2 or newer. The explicit `pytorch-cpu` uv index is restricted to those two packages and marked for Linux x86-64, where PyPI wheels pull CUDA runtime packages even for CPU execution. It supplies the same release numbers with `+cpu` wheels. An approved extension to Linux aarch64 cannot currently be locked while satisfying Docling: the CPU index's newest aarch64 Torch release is 2.0.1 and has no CPython 3.12 wheel, below Docling's minimum. The pinned PyPI aarch64 Torch wheel failed import in the worker image because CUDA libraries were missing. The Arm64 worker therefore remains blocked pending a package compatibility resolution. Windows resolves from PyPI. Every other package resolves from PyPI. The lock file retains artifact hashes, and CI rejects `nvidia-*`, `triton`, or lock indexes beyond PyPI and the explicit CPU index.
+The worker dependency group pins Docling and its parser stack. `torch==2.10.0` and matching `torchvision==0.25.0` satisfy `docling-ibm-models==4.0.5` and were published on PyPI on 2026-01-21, well before the 14-day cutoff. The explicit `pytorch-cpu` uv index is restricted to those packages on Linux x86-64, where PyPI wheels bring CUDA runtime dependencies into CPU environments; the index supplies the same release numbers with `+cpu` wheels. Linux aarch64 and Windows use PyPI. The PyPI Torch 2.10.0 aarch64 wheel is 145,996,088 bytes and works without CUDA; its NVIDIA dependencies are x86-64-only. PyPI Torch 2.11 and later aarch64 wheels are CUDA-linked and require `nvidia-*` and `triton` on Linux, so Torch is capped below 2.11. Remove that cap only after verifying a CPU-only aarch64 source for a newer Torch. Remove the extra index when PyPI stops shipping CUDA dependencies for CPU use. All other packages resolve from PyPI. `uv.lock` retains hashes, and CI rejects other indexes and any `nvidia-*` or `triton` package.
 
 | Direct package | Exact pin | PyPI publish date (UTC) | Declared license |
 | --- | --- | --- | --- |
 | Docling | 2.147.0 | 2026-11-04 | MIT |
-| torch | 2.15.0 | 2026-10-28 | Apache-2.0 with bundled third-party licenses |
-| torchvision | 0.29.2 | 2026-10-28 | BSD |
+| torch | 2.10.0 | 2026-01-21 | Apache-2.0 with bundled third-party licenses |
+| torchvision | 0.25.0 | 2026-01-21 | BSD |
 | pypdf | 7.2.0 | 2026-11-26 | BSD-3-Clause |
 | reportlab | 5.1.3 | 2026-12-01 | BSD-style ReportLab license |
 
-All listed releases predate the 14-day cutoff; `exclude-newer` is set to 2026-12-08. PyTorch CPU-index files use the same release numbers and were published on 2026-10-28. The downloaded Docling model artifacts are CDLA-Permissive-2.0; the pinned BGE tokenizer revision is MIT. Review transitive package licenses when producing a distribution SBOM.
+All listed releases predate the 14-day cutoff; `exclude-newer` is set to 2026-12-08. PyTorch CPU-index files use the same release numbers; their lock hashes are retained. The downloaded Docling model artifacts are CDLA-Permissive-2.0; the pinned BGE tokenizer revision is MIT. Review transitive package licenses when producing a distribution SBOM.
 
-Remove the extra index and its source mapping when PyPI stops shipping CUDA dependencies for CPU use. Keep CPU behavior, architecture resolution, lock hashes, and CI checks intact during that change. Do not mark Arm64 supported until its locked Torch wheel imports without CUDA libraries and passes the worker PDF smoke test. The worker image bakes Docling layout/table artifacts and the pinned BGE tokenizer, uses them offline, and sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` at runtime. Docling model artifacts use CDLA-Permissive-2.0; the BGE tokenizer is MIT licensed. Python dependency licenses and exact package pins are recorded in `backend/pyproject.toml` and `backend/uv.lock`.
+Remove the extra index and its source mapping when PyPI stops shipping CUDA dependencies for CPU use. Keep CPU behavior, architecture resolution, lock hashes, and CI checks intact during that change. The Linux aarch64 worker must pass the locked Torch import and offline PDF smoke checks in CI. The worker image bakes Docling layout/table artifacts and the pinned BGE tokenizer, uses them offline, and sets `HF_HUB_OFFLINE=1` and `TRANSFORMERS_OFFLINE=1` at runtime. Docling model artifacts use CDLA-Permissive-2.0; the BGE tokenizer is MIT licensed. Python dependency licenses and exact package pins are recorded in `backend/pyproject.toml` and `backend/uv.lock`.
 
 ## Re-enqueue a version
 

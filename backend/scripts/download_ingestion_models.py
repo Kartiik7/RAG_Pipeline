@@ -7,7 +7,7 @@ from docling.utils.model_downloader import download_models
 from transformers import AutoTokenizer
 
 TOKENIZER = "BAAI/bge-small-en-v1.5"
-TOKENIZER_REVISION = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
+TOKENIZER_REVISION = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"  # gitleaks:allow
 
 
 def main() -> None:
