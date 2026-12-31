@@ -6,9 +6,11 @@ import time
 from importlib.metadata import version
 from typing import cast
 
+from qdrant_client import QdrantClient
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from rag_platform.core.config import WorkerSettings
+from rag_platform.indexing.publisher import make_qdrant_client, publish_chunked_version
 from rag_platform.ingestion.chunker import chunker_version
 from rag_platform.ingestion.contracts import IngestPayload
 from rag_platform.ingestion.runner import IngestionFailure, copy_and_run
@@ -32,7 +34,10 @@ def register_ingestion_job(
     registry: JobRegistry,
     store: BlobStore,
     settings: WorkerSettings,
+    qdrant_client: QdrantClient | None = None,
 ) -> None:
+    index_client = qdrant_client or make_qdrant_client(settings)
+
     async def ingest(context: JobContext, payload: IngestPayload) -> None:
         async with context.tenant_transaction() as connection:
             row = (
@@ -55,20 +60,29 @@ def register_ingestion_job(
                 return
             current_chunker = chunker_version()
             parser_version = version("docling")
-            if (
+            already_chunked = (
                 row["status"] == "chunked"
                 and row["parser_name"] == PARSER_NAME
                 and row["parser_version"] == parser_version
                 and row["chunker_version"] == current_chunker
-            ):
-                return
-            await connection.execute(
-                "UPDATE document_versions SET status='processing',failure_code=NULL,"
-                "updated_at=now() "
-                "WHERE id=:version",
-                {"version": payload.version_id},
             )
+            if not already_chunked:
+                await connection.execute(
+                    "UPDATE document_versions SET status='processing',failure_code=NULL,"
+                    "updated_at=now() WHERE id=:version",
+                    {"version": payload.version_id},
+                )
             metadata = dict(row)
+
+        if already_chunked:
+            await publish_chunked_version(
+                context,
+                document_id=payload.document_id,
+                version_id=payload.version_id,
+                settings=settings,
+                client=index_client,
+            )
+            return
 
         profile = "standard" if context.attempt == 1 else "light"
         page_limit = (
@@ -208,6 +222,13 @@ def register_ingestion_job(
                 "peak_memory_bytes": result.peak_memory_bytes,
                 "failure_code": None,
             },
+        )
+        await publish_chunked_version(
+            context,
+            document_id=payload.document_id,
+            version_id=payload.version_id,
+            settings=settings,
+            client=index_client,
         )
 
     registry.register(

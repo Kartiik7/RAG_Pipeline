@@ -19,6 +19,10 @@ PERMANENT_ERROR_CODES = frozenset(
         "no_text_layer",
         "too_many_pages",
         "empty_content",
+        "embedding_failed",
+        "index_capacity",
+        "index_failed",
+        "index_unavailable",
     }
 )
 TRANSIENT_ERROR_CODES = frozenset(
@@ -29,6 +33,7 @@ TRANSIENT_ERROR_CODES = frozenset(
         "parse_timeout",
         "parse_failed",
         "resource_limit",
+        "index_unavailable",
     }
 )
 

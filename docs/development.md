@@ -10,7 +10,7 @@
 
 For local setup failures, see the [troubleshooting runbook](troubleshooting.md).
 
-The dependency lock excludes package releases uploaded after 8 December 2026 so that newly released dependencies are not selected before they have aged for 14 days. Qdrant 1.20.4 is pinned because it is an explicit Phase 1 choice.
+The dependency lock excludes package releases uploaded after 17 December 2026 so that newly released dependencies are not selected before they have aged for 14 days. Qdrant 1.20.4 is pinned because it is an explicit Phase 1 choice. Phase 8 adds worker-only `fastembed==0.10.0` and `qdrant-client==1.20.1`; both are pinned in `backend/pyproject.toml` and `backend/uv.lock`.
 
 Phase 6 adds `boto3==1.44.20` (PyPI release 7 December 2026; Apache-2.0; universal `py3-none-any` wheel, so Arm64-compatible) and dev-only `moto[s3]==5.2.6` (23 November 2026; Apache-2.0; universal wheel, so Arm64-compatible). Both met the 14-day rule when selected on 27 December. The production boto3/botocore/s3transfer/jmespath files add about 23 MB installed to the Python environment; Moto is dev-only and does not enter the production image.
 
@@ -33,6 +33,10 @@ Copy-Item .env.example .env
 | `POSTGRES_USER` | Compose/PostgreSQL | Local database user |
 | `POSTGRES_PASSWORD` | Compose/PostgreSQL | Local database password; use a random local value |
 | `QDRANT_API_KEY` | Compose/Qdrant | Local Qdrant API key; use a random local value |
+| `QDRANT_URL`, `QDRANT_COLLECTION_ALIAS`, `QDRANT_TIMEOUT_SECONDS` | Worker | Qdrant origin, active alias (`chunks_active`) and request timeout (15 seconds) |
+| `EMBEDDING_MODEL`, `EMBEDDING_MODEL_PATH`, `EMBEDDING_BATCH_SIZE`, `EMBEDDING_THREADS` | Worker | Configurable provisional document embedder and baked local files; defaults are BGE-small, batch 32, two threads |
+| `INDEX_UPSERT_BATCH`, `INDEX_MAX_POINTS` | Worker | Qdrant write batch (128) and soft collection ceiling (150,000 points) |
+| `INDEX_ORPHAN_GRACE_HOURS`, `INDEX_RECONCILE_DAYS`, `INDEX_RECONCILE_MAX_DELETES` | Worker | Index cleanup age (24 hours), interval (7 days) and deletion ceiling (500) |
 | `DATABASE_URL` | API | `rag_app` PostgreSQL connection; keep credentials local |
 | `DATABASE_ADMIN_URL` | Provisioning and Alembic | Direct owner connection; never configure this on the API |
 | `RAG_APP_PASSWORD`, `RAG_WORKER_PASSWORD` | Role provisioning | Local role passwords; generated or rotated locally |
@@ -109,6 +113,18 @@ The default stack starts PostgreSQL 18.7 and Qdrant 1.20.4; both ports bind to `
 When switching the local database from PostgreSQL 17 to 18, run `docker compose down` (without `-v`) before recreating the stack. The new `postgres18_data` volume starts empty, while the old PostgreSQL 17 volume remains untouched. Provision the database roles, run migrations, and rerun the database tests. Delete the old volume manually only when its data is no longer needed; check its exact name with `docker volume ls` first. Avoid `docker compose down -v` because it also removes the Qdrant data volume.
 
 The `app` profile also starts the separate durable-job worker. Its wake listener is exposed only on the Compose network, never published to the host. API and worker share the `blob_data` volume. Local filesystem storage is the default; production requires OCI. For local processes, set `PYTHONPATH=src`, then start the worker from `backend` with `uv run --env-file ../.env python -m rag_platform.worker`; use the same absolute `BLOB_LOCAL_ROOT` for API and worker, and set `WORKER_WAKE_ADDRESS=127.0.0.1:8765` for prompt local deletion. See [`worker.md`](worker.md) and [`documents.md`](documents.md).
+
+Phase 8 keeps Qdrant credentials only in worker settings; Compose uses its internal `qdrant:6333` hostname. Apply the current migrations and run the capability and indexing tests from `backend`:
+
+```powershell
+uv run --env-file ../.env alembic upgrade head
+uv run --env-file ../.env python scripts/verify_qdrant.py
+uv run --env-file ../.env pytest -m qdrant -rs -p no:cacheprovider
+uv run --env-file ../.env pytest -m embed -rs -p no:cacheprovider
+uv run --env-file ../.env python scripts/rebuild_index.py --dry-run
+```
+
+The embed test uses the baked/downloaded pinned model and runs offline. `scripts/rebuild_index.py --dry-run` enumerates users and each user's workspaces with the documented user/tenant transaction contexts; it does not write to Qdrant.
 
 To discard the local database and Qdrant data and rebuild the stack from scratch:
 

@@ -15,7 +15,7 @@ PostgreSQL is the source of truth. SQLAlchemy Core is used for API connections; 
 | `quota_usage` | `subject`, `quota_name`, `window_start`, `count` | composite primary key, nonnegative count; identity exception |
 | `jobs` | `id`, `tenant_id`, `type`, `payload`, status/attempt fields, lease/heartbeat fields, fixed error kind/code, dedupe key, request ID, lifecycle timestamps | tenant-owned, forced RLS; `rag_app` inserts/selects its tenant; `rag_worker` has the only cross-tenant queue policy and restricted scheduling updates |
 | `documents` | `id`, `tenant_id`, title, creator, timestamps, soft-delete timestamp, active version | tenant-owned, forced RLS; app and worker are transaction-tenant scoped |
-| `document_versions` | `id`, `tenant_id`, document, version number, status, fixed failure code, size, SHA-256, storage key, parser/chunker metadata, embedding model/revision/dimension, collection name, indexed time, timestamps | tenant-owned, forced RLS; tenant/hash index; writes reject demo workspace |
+| `document_versions` | `id`, `tenant_id`, document, version number, status (`pending`, `processing`, `chunked`, `ready`, `failed`, `superseded`), fixed failure code, size, SHA-256, storage key, parser/chunker metadata, embedding model/revision/dimension, collection name, indexed time, timestamps | tenant-owned, forced RLS; tenant/hash index; writes reject demo workspace |
 | `stored_blobs` | `storage_key`, nullable `version_id`, size, registration time | identity exception: global object registry required for orphan cleanup without cross-tenant reads; app inserts and links only, worker selects and deletes |
 
 UUID primary keys default to `gen_random_uuid()`; timestamps use `timestamptz`. No email is stored. Workspaces are tenants; the `tenant_id` column references `workspaces(id)`.
@@ -69,11 +69,13 @@ Migration `0006` records embedding and collection metadata on `document_versions
 
 | Table | `rag_app` | `rag_worker` | RLS and policy |
 |---|---|---|---|
-| `document_versions` | Existing select/insert/delete and update of pre-0006 columns only | Existing select/delete and parser/chunker updates; update of status and new embedding columns | forced tenant RLS; worker updates require tenant context and reject demo |
+| `document_versions` | Existing select/insert/delete and update of pre-0006 columns only | Existing select/delete; update of `status`, `failure_code`, `parser_name`, `parser_version`, `parser_profile`, `chunker_version`, `chunker_config`, `page_count`, `chunk_count`, `processed_at`, `updated_at`, and the five new embedding/collection columns | forced tenant RLS; worker updates require tenant context and reject demo |
 | `documents` | Existing select/insert/update/delete | Existing select/delete; update of `active_version_id` and `updated_at` only | forced tenant RLS; worker update requires tenant context and rejects demo |
-| `chunks` | Existing select | Existing select/insert/delete | unchanged from migration `0005`; forced tenant RLS and demo-write refusal |
+| `chunks` | `SELECT` | `SELECT, INSERT, DELETE` | forced tenant RLS; `chunks_select` requires current tenant; `chunks_insert` and `chunks_delete` require current tenant and reject demo |
 
 No `rag_app` grant is added for indexing metadata. The worker's cross-tenant policy set remains exactly `{jobs}`; indexing and publication use `tenant_transaction(tenant_id)`.
+
+The publishing transaction marks the new version `ready`, stores its embedding metadata, updates `documents.active_version_id`, and marks its prior active version `superseded`. All of this happens under the current tenant. The worker deletes chunks for retired versions under the same tenant context. Qdrant is not part of the PostgreSQL transaction; the active-version pointer is the final read gate.
 
 ## Background jobs (Phase 5)
 

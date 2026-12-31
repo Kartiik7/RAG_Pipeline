@@ -1,6 +1,6 @@
 # Documents and original-file lifecycle (Phase 6)
 
-This phase stores English text-based PDF originals and document metadata. Uploaded versions begin as `pending`; Phase 7 parses and chunks them asynchronously, while activation remains later work. There is no multipart transport and no public or presigned file URL.
+This phase stores English text-based PDF originals and document metadata. Uploaded versions begin as `pending`; Phase 7 parses and chunks them asynchronously, and Phase 8 embeds and indexes them before setting a version `ready` and updating `documents.active_version_id`. There is no multipart transport and no public or presigned file URL.
 
 ## API contract
 
@@ -29,7 +29,7 @@ Before writing an object, the API creates a `stored_blobs` registry row with a n
 
 ## Deletion and reconciliation
 
-Delete soft-deletes a document and inserts `document.delete` into the same tenant transaction, then calls `wake_worker()` after commit. The worker deletes original objects and registry rows before deleting version/document rows. Retries are safe and a missing object is success. Reconciliation removes old null-version registry entries. Once a week it lists the private bucket and removes objects older than the grace period that have no registry entry. The sweep switches to report-only mode if the registry is empty but objects exist. A deletion ceiling of 100 objects per run aborts oversized cleanup. Keep a distinct bucket for each environment; never point development at production data.
+Delete soft-deletes a document and inserts `document.delete` into the same tenant transaction, then calls `wake_worker()` after commit. The worker deletes Qdrant points with tenant plus document filters first, then deletes original objects and registry rows before deleting version/document rows. If Qdrant is unavailable, the job retries and leaves PostgreSQL rows and blobs available for the next attempt. Retries are safe and already-deleted points or missing objects are success. Reconciliation removes old null-version registry entries. Once a week it lists the private bucket and removes objects older than the grace period that have no registry entry. The sweep switches to report-only mode if the registry is empty but objects exist. A deletion ceiling of 100 objects per run aborts oversized cleanup. Keep a distinct bucket for each environment; never point development at production data.
 
 ## OCI setup checklist
 
@@ -43,7 +43,7 @@ Oracle documents path-style endpoint configuration and S3 compatibility [here](h
 
 ## Phase 7 and Phase 8 hooks
 
-Phase 7 enqueues `document.ingest` in the same tenant transaction that creates each document version, then wakes the worker after commit. A catch-up scan for pending versions is deliberately not built: it would require a cross-tenant read that row-level security forbids. Stuck or legacy versions are handled by the operator command `scripts/reingest_version.py` and the Phase 7 ingestion runbook. Phase 8 extends the existing `document.delete` handler before the final version/document deletes to remove chunks and index entries.
+Phase 7 enqueues `document.ingest` in the same tenant transaction that creates each document version, then wakes the worker after commit. A catch-up scan for pending versions is deliberately not built: it would require a cross-tenant read that row-level security forbids. Stuck or legacy versions are handled by the operator command `scripts/reingest_version.py` and the Phase 7 ingestion runbook. Phase 8 continues the same job from `chunked` to `ready`, atomically publishes `active_version_id`, and extends `document.delete` to remove index entries before deleting rows. See [indexing.md](indexing.md).
 
 ## Windows local smoke check
 

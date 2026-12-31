@@ -233,8 +233,7 @@ class FakeEmbedder:
         for text in texts:
             digest = hashlib.sha256(text.encode("utf-8")).digest()
             values = [
-                (digest[index % len(digest)] - 127.5) / 127.5
-                for index in range(self.dimension)
+                (digest[index % len(digest)] - 127.5) / 127.5 for index in range(self.dimension)
             ]
             norm = math.sqrt(sum(value * value for value in values)) or 1.0
             vectors.append([value / norm for value in values])

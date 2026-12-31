@@ -52,7 +52,7 @@ jobs:
           exit 0
 
   db-tests:
-    name: PostgreSQL tenancy tests
+    name: PostgreSQL tenancy and index publication tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -70,9 +70,24 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
+      qdrant:
+        image: qdrant/qdrant:v1.20.4@sha256:82ffd84c4e2fff9634e7d2ef1e48c17f397585e0f96e6d90362b95c89d8e6439
+        env:
+          QDRANT__SERVICE__API_KEY: phase8-ci-local-key
+          QDRANT__TELEMETRY_DISABLED: "true"
+        ports:
+          - 6333:6333
+        options: >-
+          --health-cmd "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
     defaults:
       run:
         working-directory: backend
+    env:
+      QDRANT_URL: http://127.0.0.1:6333
+      QDRANT_API_KEY: phase8-ci-local-key
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -97,7 +112,7 @@ jobs:
             echo "DATABASE_URL=postgresql+psycopg://rag_app:$APP_PASSWORD@127.0.0.1:5432/rag_platform"
             echo "REQUIRE_DB_TESTS=1"
           } >> "$GITHUB_ENV"
-      - run: uv sync --locked
+      - run: uv sync --locked --group worker
       - run: uv run python ../scripts/provision_roles.py
       - run: uv run alembic upgrade head
       - run: uv run alembic downgrade base
@@ -126,7 +141,42 @@ jobs:
       - run: uv run --locked --group worker ruff check src tests
       - run: uv run --locked --group worker ruff format --check src tests
       - run: uv run --locked --group worker mypy src tests
-      - run: uv run --locked --group worker pytest -m "not ingest"
+      - run: uv run --locked --group worker pytest -m "not ingest and not embed and not qdrant and not qdrant_cloud"
+
+  index-tests:
+    name: Qdrant index tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      qdrant:
+        image: qdrant/qdrant:v1.20.4@sha256:82ffd84c4e2fff9634e7d2ef1e48c17f397585e0f96e6d90362b95c89d8e6439
+        env:
+          QDRANT__SERVICE__API_KEY: phase8-ci-local-key
+          QDRANT__TELEMETRY_DISABLED: "true"
+        ports:
+          - 6333:6333
+        options: >-
+          --health-cmd "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333'"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      QDRANT_URL: http://127.0.0.1:6333
+      QDRANT_API_KEY: phase8-ci-local-key
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.0"
+          enable-cache: true
+      - run: uv sync --locked --group worker
+      - run: uv run --locked --group worker pytest -m qdrant -rs -p no:cacheprovider
 
   ingestion-tests:
     name: Ingestion isolated-process tests
@@ -145,7 +195,9 @@ jobs:
           version: "0.13.0"
           enable-cache: true
       - run: uv sync --locked --group worker
+      - run: uv run --locked --group worker python scripts/download_embedding_model.py .data/models/embedding
       - run: uv run --locked --group worker pytest -m ingest
+      - run: uv run --locked --group worker pytest -m embed -rs -p no:cacheprovider
 
   image:
     name: ${{ matrix.target }} image
