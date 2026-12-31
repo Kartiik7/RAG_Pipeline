@@ -174,6 +174,12 @@ async def rebuild(*, dry_run: bool, target: str | None, switch: bool) -> dict[st
     return totals
 
 
+def _event_loop_factory() -> asyncio.AbstractEventLoop:
+    if sys.platform == "win32":
+        return asyncio.SelectorEventLoop()
+    return asyncio.new_event_loop()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Rebuild a Qdrant index from tenant-scoped PostgreSQL chunks."
@@ -187,7 +193,8 @@ def main() -> int:
     )
     args = parser.parse_args()
     totals = asyncio.run(
-        rebuild(dry_run=args.dry_run, target=args.collection, switch=args.switch_alias)
+        rebuild(dry_run=args.dry_run, target=args.collection, switch=args.switch_alias),
+        loop_factory=_event_loop_factory,
     )
     print(", ".join(f"{key}={value}" for key, value in totals.items()))
     return 0
