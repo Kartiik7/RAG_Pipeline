@@ -1112,6 +1112,36 @@ async def test_role_privileges_and_tenant_table_guard(engine: AsyncEngine) -> No
                 text("SELECT has_column_privilege('rag_worker', 'jobs', :column, 'UPDATE')"),
                 {"column": column},
             )
+        for column in (
+            "embedding_model",
+            "embedding_revision",
+            "embedding_dimension",
+            "collection_name",
+            "indexed_at",
+        ):
+            assert await connection.scalar(
+                text(
+                    "SELECT has_column_privilege('rag_worker', 'document_versions', :column, "
+                    "'UPDATE')"
+                ),
+                {"column": column},
+            )
+            assert not await connection.scalar(
+                text(
+                    "SELECT has_column_privilege('rag_app', 'document_versions', :column, 'UPDATE')"
+                ),
+                {"column": column},
+            )
+        for column in ("active_version_id", "updated_at"):
+            assert await connection.scalar(
+                text("SELECT has_column_privilege('rag_worker', 'documents', :column, 'UPDATE')"),
+                {"column": column},
+            )
+        for column in ("tenant_id", "title", "deleted_at"):
+            assert not await connection.scalar(
+                text("SELECT has_column_privilege('rag_worker', 'documents', :column, 'UPDATE')"),
+                {"column": column},
+            )
         assert not await connection.scalar(
             text("SELECT has_table_privilege(current_user, 'identities', 'DELETE')")
         )
@@ -1121,7 +1151,15 @@ async def test_role_privileges_and_tenant_table_guard(engine: AsyncEngine) -> No
                    WHERE schemaname='public' AND 'rag_worker'=ANY(roles)"""
             )
         )
-        assert cross_tenant_policy_tables([tuple(row) for row in worker_policies.all()]) == {"jobs"}
+        policy_rows = [tuple(row) for row in worker_policies.all()]
+        assert cross_tenant_policy_tables(policy_rows) == {"jobs"}
+        document_update = next(
+            row for row in policy_rows if row[0] == "documents" and row[1] and row[2]
+        )
+        assert "current_tenant_id()" in document_update[1]
+        assert "current_tenant_id()" in document_update[2]
+        assert "demo" in document_update[1]
+        assert "demo" in document_update[2]
 
 
 @pytest.mark.asyncio
@@ -2318,3 +2356,87 @@ async def test_documents_are_forced_tenant_rls_and_demo_writes_are_rejected(
             "SELECT has_column_privilege('rag_app','stored_blobs','size_bytes','UPDATE')"
         )
         assert not size_update.scalar_one()
+
+
+@pytest.mark.asyncio
+async def test_worker_can_publish_only_within_its_tenant(
+    engine: AsyncEngine,
+    test_database_url: str,
+) -> None:
+    tenant_a, tenant_b = uuid.uuid4(), uuid.uuid4()
+    user_a, user_b = uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_a, user_a, name="index publish A")
+    await create_workspace(engine, tenant_b, user_b, name="index publish B")
+
+    records: list[tuple[uuid.UUID, uuid.UUID]] = []
+    for tenant_id, user_id in ((tenant_a, user_a), (tenant_b, user_b)):
+        async with tenant_transaction(engine, tenant_id, user_id) as connection:
+            document_id = cast(
+                uuid.UUID,
+                (
+                    await connection.execute(
+                        "INSERT INTO documents(tenant_id,title,created_by) "
+                        "VALUES (:tenant,'publish.pdf',:user) RETURNING id",
+                        {"tenant": tenant_id, "user": user_id},
+                    )
+                ).scalar_one(),
+            )
+            version_id = cast(
+                uuid.UUID,
+                (
+                    await connection.execute(
+                        "INSERT INTO document_versions(tenant_id,document_id,version_number,"
+                        "size_bytes,sha256,storage_key) VALUES (:tenant,:document,1,8,:sha,:key) "
+                        "RETURNING id",
+                        {
+                            "tenant": tenant_id,
+                            "document": document_id,
+                            "sha": bytes([len(records) + 1]) * 32,
+                            "key": "blobs/" + uuid.uuid4().hex,
+                        },
+                    )
+                ).scalar_one(),
+            )
+            records.append((document_id, version_id))
+
+    worker = _worker_engine(test_database_url)
+    try:
+        async with tenant_transaction(worker, tenant_a) as connection:
+            version_update = await connection.execute(
+                "UPDATE document_versions SET status='ready',embedding_model=:model,"
+                "embedding_revision=:revision,embedding_dimension=384,collection_name=:collection,"
+                "indexed_at=now(),updated_at=now() WHERE id=:version",
+                {
+                    "model": "BAAI/bge-small-en-v1.5",
+                    "revision": "test-revision",
+                    "collection": "chunks-bge-small-en-v1.5-s1",
+                    "version": records[0][1],
+                },
+            )
+            assert version_update.rowcount == 1
+            document_update = await connection.execute(
+                "UPDATE documents SET active_version_id=:version,updated_at=now() "
+                "WHERE id=:document",
+                {"version": records[0][1], "document": records[0][0]},
+            )
+            assert document_update.rowcount == 1
+            cross_tenant_update = await connection.execute(
+                "UPDATE documents SET active_version_id=:version WHERE id=:document",
+                {"version": records[1][1], "document": records[1][0]},
+            )
+            assert cross_tenant_update.rowcount == 0
+
+        async with tenant_transaction(engine, tenant_a) as connection:
+            state = (
+                await connection.execute(
+                    "SELECT d.active_version_id,v.status,v.embedding_dimension "
+                    "FROM documents d JOIN document_versions v ON v.id=d.active_version_id "
+                    "WHERE d.id=:document",
+                    {"document": records[0][0]},
+                )
+            ).one()
+            assert state == (records[0][1], "ready", 384)
+    finally:
+        await worker.dispose()
+        await delete_workspace(engine, tenant_a)
+        await delete_workspace(engine, tenant_b)
