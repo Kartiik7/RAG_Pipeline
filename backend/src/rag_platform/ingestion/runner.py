@@ -105,7 +105,9 @@ async def run_child(
     with tempfile.TemporaryDirectory(prefix="rag-ingest-") as temporary:
         temp_dir = Path(temporary)
         output_path = temp_dir / "result.json"
-        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+        creationflags = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if sys.platform == "win32" else 0
+        )
         process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
