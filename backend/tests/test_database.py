@@ -40,6 +40,7 @@ from rag_platform.db.transactions import (
     tenant_transaction,
     user_transaction,
 )
+from rag_platform.ingestion.contracts import IngestPayload
 from rag_platform.jobs.enqueue import enqueue_job
 from rag_platform.jobs.queue import (
     claim_next,
@@ -105,7 +106,8 @@ async def engine(test_database_url: str) -> AsyncIterator[AsyncEngine]:
         ) as connection:
             connection.execute(
                 "TRUNCATE TABLE users, identities, workspaces, memberships, sessions, "
-                "auth_flows, quota_usage, jobs, documents, document_versions, stored_blobs CASCADE"
+                "auth_flows, quota_usage, jobs, documents, document_versions, chunks, "
+                "stored_blobs CASCADE"
             )
 
 
@@ -1372,6 +1374,154 @@ async def test_enqueue_rolls_back_deduplicates_and_reuses_completed_key(
             assert later.id != first.id
     finally:
         request_id_var.reset(stored_request_id)
+        await delete_workspace(engine, tenant_id)
+
+
+@pytest.mark.asyncio
+async def test_ingestion_version_and_job_share_one_tenant_transaction(
+    engine: AsyncEngine,
+) -> None:
+    tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_id, user_id, name="ingestion-atomicity")
+    registry = JobRegistry()
+    registry.register(
+        "document.ingest", JobDefinition(IngestPayload, timeout_seconds=420, max_attempts=3)
+    )
+    request_token = request_id_var.set("ingestion-atomicity-request")
+
+    async def insert_version(connection: Any) -> tuple[uuid.UUID, uuid.UUID]:
+        document_id = uuid.uuid4()
+        version_id = uuid.uuid4()
+        await connection.execute(
+            "INSERT INTO documents(id,tenant_id,title,created_by) "
+            "VALUES (:id,:tenant,'fixture.pdf',:user)",
+            {"id": document_id, "tenant": tenant_id, "user": user_id},
+        )
+        await connection.execute(
+            """INSERT INTO document_versions(
+                   id,tenant_id,document_id,version_number,size_bytes,sha256,storage_key)
+               VALUES (:id,:tenant,:document,1,1,:sha,:key)""",
+            {
+                "id": version_id,
+                "tenant": tenant_id,
+                "document": document_id,
+                "sha": bytes(32),
+                "key": f"blobs/{uuid.uuid4().hex}",
+            },
+        )
+        await enqueue_job(
+            connection,
+            tenant_id,
+            "document.ingest",
+            IngestPayload(document_id=document_id, version_id=version_id),
+            dedupe_key=str(version_id),
+            registry=registry,
+        )
+        return document_id, version_id
+
+    try:
+        async with tenant_transaction(engine, tenant_id, user_id) as connection:
+            committed_document, committed_version = await insert_version(connection)
+        async with tenant_transaction(engine, tenant_id) as connection:
+            committed = (
+                (
+                    await connection.execute(
+                        "SELECT payload FROM jobs WHERE type='document.ingest' "
+                        "AND tenant_id=:tenant",
+                        {"tenant": tenant_id},
+                    )
+                )
+                .mappings()
+                .one()
+            )
+            assert committed["payload"] == {
+                "document_id": str(committed_document),
+                "version_id": str(committed_version),
+            }
+
+        rolled_back_ids: tuple[uuid.UUID, uuid.UUID] | None = None
+        with pytest.raises(RuntimeError, match="version and job rollback"):
+            async with tenant_transaction(engine, tenant_id, user_id) as connection:
+                rolled_back_ids = await insert_version(connection)
+                raise RuntimeError("version and job rollback")
+        assert rolled_back_ids is not None
+        async with tenant_transaction(engine, tenant_id) as connection:
+            for table, row_id in zip(
+                ("documents", "document_versions"), rolled_back_ids, strict=True
+            ):
+                assert (
+                    await connection.execute(f"SELECT id FROM {table} WHERE id=:id", {"id": row_id})
+                ).one_or_none() is None
+            assert (
+                await connection.execute(
+                    "SELECT count(*) FROM jobs WHERE type='document.ingest' AND tenant_id=:tenant",
+                    {"tenant": tenant_id},
+                )
+            ).scalar_one() == 1
+    finally:
+        request_id_var.reset(request_token)
+        await delete_workspace(engine, tenant_id)
+
+
+@pytest.mark.asyncio
+async def test_worker_chunk_writes_remain_tenant_scoped(
+    engine: AsyncEngine,
+    test_database_url: str,
+) -> None:
+    tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_id, user_id, name="chunk-rls")
+    document_id, version_id = uuid.uuid4(), uuid.uuid4()
+    async with tenant_transaction(engine, tenant_id, user_id) as connection:
+        await connection.execute(
+            "INSERT INTO documents(id,tenant_id,title,created_by) "
+            "VALUES (:id,:tenant,'chunk-test.pdf',:user)",
+            {"id": document_id, "tenant": tenant_id, "user": user_id},
+        )
+        await connection.execute(
+            """INSERT INTO document_versions(
+                   id,tenant_id,document_id,version_number,size_bytes,sha256,storage_key)
+               VALUES (:id,:tenant,:document,1,1,:sha,:key)""",
+            {
+                "id": version_id,
+                "tenant": tenant_id,
+                "document": document_id,
+                "sha": bytes(32),
+                "key": f"blobs/{uuid.uuid4().hex}",
+            },
+        )
+    worker_engine = _worker_engine(test_database_url)
+    try:
+        values = {
+            "tenant": tenant_id,
+            "document": document_id,
+            "version": version_id,
+            "text": "tenant-scoped chunk",
+        }
+        async with tenant_transaction(worker_engine, tenant_id) as connection:
+            await connection.execute(
+                """INSERT INTO chunks(
+                       tenant_id,document_id,version_id,chunk_index,text,token_count,
+                       page_start,page_end,section_path,kind)
+                   VALUES (:tenant,:document,:version,0,:text,3,1,1,'{}','paragraph')""",
+                values,
+            )
+        with pytest.raises(DBAPIError):
+            async with tenant_transaction(worker_engine, tenant_id) as connection:
+                await connection.execute(
+                    """INSERT INTO chunks(
+                           tenant_id,document_id,version_id,chunk_index,text,token_count,
+                           page_start,page_end,section_path,kind)
+                       VALUES (:other,:document,:version,1,:text,3,1,1,'{}','paragraph')""",
+                    {**values, "other": uuid.uuid4()},
+                )
+        async with tenant_transaction(engine, tenant_id) as connection:
+            assert (
+                await connection.execute(
+                    "SELECT count(*) FROM chunks WHERE tenant_id=:tenant", {"tenant": tenant_id}
+                )
+            ).scalar_one() == 1
+    finally:
+        await worker_engine.dispose()
         await delete_workspace(engine, tenant_id)
 
 

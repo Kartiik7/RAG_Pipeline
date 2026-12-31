@@ -23,3 +23,4 @@ Do not rewrite an accepted decision: add a new record that supersedes it. Provis
 | [0017](0017-frontend-stack.md) | Frontend stack | Accepted |
 | [0018](0018-job-queue-and-worker-design.md) | Job queue and worker design | Accepted |
 | [0019](0019-document-storage-and-lifecycle.md) | Document storage and lifecycle | Accepted |
+| [0020](0020-ingestion-pipeline.md) | Isolated PDF ingestion and PostgreSQL chunks | Accepted |

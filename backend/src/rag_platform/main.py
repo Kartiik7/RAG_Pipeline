@@ -25,6 +25,7 @@ from rag_platform.core.request_context import (
     request_id_var,
 )
 from rag_platform.db.engine import create_database_engine
+from rag_platform.ingestion.contracts import IngestPayload
 from rag_platform.jobs.registry import JobDefinition, JobRegistry
 from rag_platform.storage import create_blob_store
 
@@ -83,6 +84,10 @@ def create_app(
     blob_store = create_blob_store(settings)
     job_registry = JobRegistry()
     job_registry.register("document.delete", JobDefinition(DeletePayload, timeout_seconds=120))
+    job_registry.register(
+        "document.ingest",
+        JobDefinition(IngestPayload, timeout_seconds=420, max_attempts=3),
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:

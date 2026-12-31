@@ -102,7 +102,7 @@ jobs:
       - run: uv run alembic upgrade head
       - run: uv run alembic downgrade base
       - run: uv run alembic upgrade head
-      - run: uv run pytest -m db
+      - run: uv run pytest -m db --ignore=tests/test_ingestion.py
 
   quality:
     name: Python quality
@@ -120,16 +120,41 @@ jobs:
         with:
           version: "0.13.0"
           enable-cache: true
-      - run: uv sync --locked
-      - run: uv run ruff check src tests
-      - run: uv run ruff format --check src tests
-      - run: uv run mypy src tests
-      - run: uv run pytest
+      - run: uv sync --locked --group worker
+      - name: Enforce Python lock source and CPU package policy
+        run: python ../scripts/check_uv_lock.py
+      - run: uv run --locked --group worker ruff check src tests
+      - run: uv run --locked --group worker ruff format --check src tests
+      - run: uv run --locked --group worker mypy src tests
+      - run: uv run --locked --group worker pytest -m "not ingest"
 
-  image:
-    name: Multi-architecture image
+  ingestion-tests:
+    name: Ingestion isolated-process tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.0"
+          enable-cache: true
+      - run: uv sync --locked --group worker
+      - run: uv run --locked --group worker pytest -m ingest
+
+  image:
+    name: ${{ matrix.target }} image
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [api, worker]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
@@ -138,11 +163,40 @@ jobs:
         with:
           context: ./backend
           file: ./backend/Dockerfile
-          platforms: linux/amd64,linux/arm64
+          platforms: ${{ github.event_name == 'pull_request' && 'linux/amd64' || 'linux/amd64,linux/arm64' }}
+          target: ${{ matrix.target }}
           push: false
           tags: rag-platform:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=rag-${{ matrix.target }}
+          cache-to: type=gha,mode=max,scope=rag-${{ matrix.target }}
+
+  worker-import-smoke:
+    name: Worker Torch and Docling import (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+          - platform: linux/arm64
+            arch: arm64
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          platforms: ${{ matrix.platform }}
+          target: worker
+          push: false
+          load: true
+          tags: rag-platform:worker-import-${{ matrix.arch }}
+      - name: Verify CPU Torch and offline Docling import
+        run: docker run --rm --platform "${{ matrix.platform }}" "rag-platform:worker-import-${{ matrix.arch }}" python -c "import torch, docling; print(torch.__version__, torch.cuda.is_available())"
 
   secrets:
     name: Full-history secret scan

@@ -8,6 +8,8 @@
 - Docker with Docker Compose v2 for PostgreSQL, Qdrant, and image checks
 - Node.js 26.15.1 for frontend development (see [Frontend guide](frontend.md))
 
+For local setup failures, see the [troubleshooting runbook](troubleshooting.md).
+
 The dependency lock excludes package releases uploaded after 8 December 2026 so that newly released dependencies are not selected before they have aged for 14 days. Qdrant 1.20.4 is pinned because it is an explicit Phase 1 choice.
 
 Phase 6 adds `boto3==1.44.20` (PyPI release 7 December 2026; Apache-2.0; universal `py3-none-any` wheel, so Arm64-compatible) and dev-only `moto[s3]==5.2.6` (23 November 2026; Apache-2.0; universal wheel, so Arm64-compatible). Both met the 14-day rule when selected on 27 December. The production boto3/botocore/s3transfer/jmespath files add about 23 MB installed to the Python environment; Moto is dev-only and does not enter the production image.

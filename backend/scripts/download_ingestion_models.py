@@ -1,0 +1,36 @@
+"""Bake the minimal offline parser and tokenizer artifacts into the worker image."""
+
+from pathlib import Path
+import sys
+
+from docling.utils.model_downloader import download_models
+from transformers import AutoTokenizer
+
+TOKENIZER = "BAAI/bge-small-en-v1.5"
+TOKENIZER_REVISION = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"  # gitleaks:allow
+
+
+def main() -> None:
+    root = Path(sys.argv[1]) if len(sys.argv) == 2 else Path("/opt/models")
+    download_models(
+        root / "docling",
+        with_layout=True,
+        with_tableformer=True,
+        with_tableformer_v2=False,
+        with_code_formula=False,
+        with_picture_classifier=False,
+        with_smolvlm=False,
+        with_granitedocling=False,
+        with_smoldocling=False,
+        with_granite_vision=False,
+        with_rapidocr=False,
+        with_easyocr=False,
+        with_nemotron_ocr=False,
+    )
+    tokenizer_path = root / "tokenizer"
+    tokenizer = AutoTokenizer.from_pretrained(TOKENIZER, revision=TOKENIZER_REVISION)
+    tokenizer.save_pretrained(tokenizer_path)
+
+
+if __name__ == "__main__":
+    main()

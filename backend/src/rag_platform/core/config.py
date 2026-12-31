@@ -203,6 +203,15 @@ class WorkerSettings(BaseSettings):
     worker_heartbeat_seconds: int = 30
     worker_sweep_seconds: int = 3600
     worker_maintenance_seconds: int = 3600
+    guest_upload_pages_limit: int = 30
+    ingest_max_pages: int = 100
+    ingest_parse_timeout_seconds: int = 300
+    ingest_num_threads: int = 2
+    chunk_max_tokens: int = 400
+    chunk_tokenizer: str = "BAAI/bge-small-en-v1.5"
+    chunk_tokenizer_revision: str = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"
+    chunk_tokenizer_path: str | None = None
+    docling_artifacts_path: str | None = None
     blob_store: BlobStoreKind = "local"
     blob_local_root: str = ".data/blobs"
     oci_s3_endpoint: str | None = None
@@ -219,6 +228,11 @@ class WorkerSettings(BaseSettings):
         "worker_heartbeat_seconds",
         "worker_sweep_seconds",
         "worker_maintenance_seconds",
+        "guest_upload_pages_limit",
+        "ingest_max_pages",
+        "ingest_parse_timeout_seconds",
+        "ingest_num_threads",
+        "chunk_max_tokens",
     )
     @classmethod
     def positive_worker_setting(cls, value: int) -> int:
@@ -228,6 +242,12 @@ class WorkerSettings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_worker_settings(self) -> "WorkerSettings":
+        if self.chunk_max_tokens > 512:
+            raise ValueError(
+                "CHUNK_MAX_TOKENS must not exceed the selected model's 512-token limit."
+            )
+        if self.ingest_max_pages > 1000 or self.guest_upload_pages_limit > 1000:
+            raise ValueError("Ingestion page limits must not exceed 1000 pages.")
         if self.worker_wake_port > 65535:
             raise ValueError("WORKER_WAKE_PORT must be between 1 and 65535.")
         if self.worker_heartbeat_seconds >= self.worker_lease_seconds:
