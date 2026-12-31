@@ -226,6 +226,7 @@ class WorkerSettings(BaseSettings):
     qdrant_collection_alias: str = "chunks_active"
     qdrant_timeout_seconds: int = 15
     embedding_model: str = "BAAI/bge-small-en-v1.5"
+    embedding_model_path: str = ".data/models/embedding"
     embedding_batch_size: int = 32
     embedding_threads: int = 2
     index_upsert_batch: int = 128

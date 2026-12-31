@@ -11,11 +11,13 @@ RUN uv sync --locked --no-dev --no-install-project --compile-bytecode
 COPY src ./src
 
 FROM uv-base AS worker-builder
+ARG EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv
+ENV PYTHONPATH=/app/src
 RUN uv sync --locked --no-dev --group worker --no-install-project --compile-bytecode
 COPY src ./src
 COPY scripts ./scripts
-RUN /opt/venv/bin/python scripts/download_ingestion_models.py
+RUN EMBEDDING_MODEL=${EMBEDDING_MODEL} /opt/venv/bin/python scripts/download_ingestion_models.py
 
 FROM ${PYTHON_IMAGE} AS runtime-base
 ENV PATH="/opt/venv/bin:${PATH}" \
@@ -42,6 +44,7 @@ ENV HF_HUB_OFFLINE=1 \
     PYTHONPATH=/app/src \
     DOCLING_ARTIFACTS_PATH=/opt/models/docling \
     CHUNK_TOKENIZER_PATH=/opt/models/tokenizer \
+    EMBEDDING_MODEL_PATH=/opt/models/embedding \
     TMP=/tmp/rag-ingestion \
     TEMP=/tmp/rag-ingestion
 COPY --from=worker-builder /opt/venv /opt/venv

@@ -1,9 +1,11 @@
 """Bake the minimal offline parser and tokenizer artifacts into the worker image."""
 
-from pathlib import Path
+import os
 import sys
+from pathlib import Path
 
 from docling.utils.model_downloader import download_models
+from download_embedding_model import download_embedding_model
 from transformers import AutoTokenizer
 
 TOKENIZER = "BAAI/bge-small-en-v1.5"
@@ -30,6 +32,9 @@ def main() -> None:
     tokenizer_path = root / "tokenizer"
     tokenizer = AutoTokenizer.from_pretrained(TOKENIZER, revision=TOKENIZER_REVISION)
     tokenizer.save_pretrained(tokenizer_path)
+    download_embedding_model(
+        root / "embedding", os.environ.get("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
+    )
 
 
 if __name__ == "__main__":

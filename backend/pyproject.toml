@@ -97,4 +97,7 @@ markers = [
     "ingest: tests requiring the worker parser dependencies",
     "neon: tests requiring the Neon dev branch",
     "oci: tests requiring a configured development OCI bucket",
+    "embed: tests requiring the real offline embedding model",
+    "qdrant: tests requiring the local Qdrant service",
+    "qdrant_cloud: tests requiring an explicitly configured Qdrant Cloud cluster",
 ]
