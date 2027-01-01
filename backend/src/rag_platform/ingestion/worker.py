@@ -9,9 +9,9 @@ from typing import cast
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from rag_platform.core.config import WorkerSettings
-from rag_platform.ingestion.chunker import chunker_version
 from rag_platform.ingestion.contracts import IngestPayload
 from rag_platform.ingestion.runner import IngestionFailure, copy_and_run
+from rag_platform.ingestion.versions import chunker_version
 from rag_platform.jobs.registry import (
     JobContext,
     JobDefinition,
@@ -33,7 +33,7 @@ def register_ingestion_job(
     store: BlobStore,
     settings: WorkerSettings,
 ) -> None:
-    async def ingest(context: JobContext, payload: IngestPayload) -> None:
+    async def ingest_once(context: JobContext, payload: IngestPayload) -> None:
         async with context.tenant_transaction() as connection:
             row = (
                 (
@@ -209,6 +209,34 @@ def register_ingestion_job(
                 "failure_code": None,
             },
         )
+
+    async def ingest(context: JobContext, payload: IngestPayload) -> None:
+        try:
+            await ingest_once(context, payload)
+        except (PermanentJobError, TransientJobError):
+            raise
+        except Exception as exc:
+            if context.attempt < MAX_ATTEMPTS:
+                raise
+            async with context.tenant_transaction() as connection:
+                await connection.execute(
+                    "UPDATE document_versions SET status='failed',failure_code='parse_failed',"
+                    "updated_at=now() WHERE id=:version",
+                    {"version": payload.version_id},
+                )
+            logger.info(
+                "document_ingestion_finished",
+                extra={
+                    "version_id": str(payload.version_id),
+                    "page_count": None,
+                    "chunk_count": 0,
+                    "profile": "light" if context.attempt > 1 else "standard",
+                    "parse_seconds": None,
+                    "peak_memory_bytes": None,
+                    "failure_code": "parse_failed",
+                },
+            )
+            raise PermanentJobError("parse_failed") from exc
 
     registry.register(
         "document.ingest",

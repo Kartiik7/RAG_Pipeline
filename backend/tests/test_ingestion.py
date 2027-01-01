@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
+import time
+from collections.abc import Coroutine
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -18,7 +22,7 @@ from rag_platform.core.config import WorkerSettings
 from rag_platform.ingestion.child import precheck_pdf
 from rag_platform.ingestion.chunker import _remove_repeated_margin_lines
 from rag_platform.ingestion.contracts import ChildResult, IngestPayload
-from rag_platform.ingestion.runner import _child_environment, run_child
+from rag_platform.ingestion.runner import IngestionFailure, _child_environment, run_child
 
 pytestmark = pytest.mark.ingest
 
@@ -44,6 +48,10 @@ def _settings() -> WorkerSettings:
     )
 
 
+def _run_selector(awaitable: Coroutine[Any, Any, ChildResult]) -> ChildResult:
+    return asyncio.run(awaitable, loop_factory=asyncio.SelectorEventLoop)
+
+
 def test_child_environment_does_not_inherit_database_or_cloud_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -63,6 +71,90 @@ def test_child_environment_does_not_inherit_database_or_cloud_credentials(
     assert environment["INGEST_MAX_PAGES"] == "100"
     if sys.platform == "win32":
         assert environment["USERNAME"] == "rag-worker"
+
+
+def test_real_runner_uses_selector_loop_with_stand_in_child(tmp_path: Path) -> None:
+    source = tmp_path / "input.pdf"
+    source.write_bytes(b"stand-in")
+    output = {
+        "page_count": 1,
+        "parser_name": "stand-in",
+        "parser_version": "1",
+        "parser_profile": "standard",
+        "chunker_version": "stand-in-1",
+        "tokenizer_name": "stand-in",
+        "tokenizer_revision": "stand-in-1",
+        "chunk_max_tokens": 400,
+        "chunks": [
+            {
+                "text": "safe stand-in content",
+                "token_count": 4,
+                "page_start": 1,
+                "page_end": 1,
+                "section_path": [],
+                "kind": "paragraph",
+            }
+        ],
+    }
+    child = tmp_path / "stand_in.py"
+    child.write_text(
+        "from pathlib import Path\nimport sys\n"
+        f"Path(sys.argv[-2]).write_text({json.dumps(json.dumps(output))}, encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+
+    result = _run_selector(
+        run_child(
+            source,
+            profile="standard",
+            page_limit=1,
+            settings=_settings(),
+            child_command=(sys.executable, str(child)),
+        )
+    )
+
+    assert result.page_count == 1
+    assert [chunk.text for chunk in result.chunks] == ["safe stand-in content"]
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="taskkill process-tree behavior is Windows-only"
+)
+def test_windows_timeout_kills_stand_in_child_process_tree(tmp_path: Path) -> None:
+    source = tmp_path / "input.pdf"
+    source.write_bytes(b"stand-in")
+    pid_file = tmp_path / "descendant.pid"
+    child = tmp_path / "spawn_tree.py"
+    child.write_text(
+        "import subprocess,sys,time\n"
+        "descendant=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)'])\n"
+        "open(sys.argv[1],'w').write(str(descendant.pid))\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    settings = _settings().model_copy(update={"ingest_parse_timeout_seconds": 1})
+
+    with pytest.raises(IngestionFailure, match="parse_timeout"):
+        _run_selector(
+            run_child(
+                source,
+                profile="standard",
+                page_limit=1,
+                settings=settings,
+                child_command=(sys.executable, str(child), str(pid_file)),
+            )
+        )
+
+    descendant_pid = int(pid_file.read_text(encoding="utf-8"))
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        try:
+            os.kill(descendant_pid, 0)
+        except OSError:
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail("The timed-out child left its descendant running.")
 
 
 def test_precheck_rejects_encrypted_and_corrupt_documents(tmp_path: Path) -> None:
