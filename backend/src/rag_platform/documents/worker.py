@@ -1,12 +1,12 @@
+from __future__ import annotations
+
 import asyncio
-from typing import cast
+from typing import TYPE_CHECKING, cast
 from uuid import UUID
 
 from pydantic import BaseModel
-from qdrant_client import QdrantClient
 
 from rag_platform.core.config import WorkerSettings
-from rag_platform.indexing.index import delete_document as delete_document_points
 from rag_platform.jobs.registry import (
     JobContext,
     JobDefinition,
@@ -15,6 +15,9 @@ from rag_platform.jobs.registry import (
     TransientJobError,
 )
 from rag_platform.storage.base import BlobStore
+
+if TYPE_CHECKING:
+    from qdrant_client import QdrantClient
 
 
 class DeleteDocumentPayload(BaseModel):
@@ -28,6 +31,8 @@ def register_document_jobs(
     qdrant_client: QdrantClient,
 ) -> None:
     async def delete_document(context: JobContext, payload: DeleteDocumentPayload) -> None:
+        from rag_platform.indexing.index import delete_document as delete_document_points
+
         async with context.tenant_transaction() as connection:
             result = await connection.execute(
                 "SELECT id, storage_key, collection_name FROM document_versions "

@@ -36,6 +36,12 @@ uv run --project backend python scripts/reingest_version.py <TENANT_UUID> <VERSI
 
 The command does not scan tenants or versions. It does not print connection URLs or document content. If `WORKER_WAKE_ADDRESS` is configured, it sends the normal wake after commit; the scheduled queue sweep remains the fallback.
 
+## Windows worker troubleshooting
+
+The Windows worker uses `SelectorEventLoop` so asynchronous psycopg connections work. That loop does not implement asyncio subprocess transports. The ingestion runner therefore starts and waits for the isolated child with `subprocess.Popen` through `asyncio.to_thread`; do not replace this with `asyncio.create_subprocess_exec`. On timeout, Windows terminates the child and descendants with `taskkill /T /F`; Linux uses a process group.
+
+If an ingestion job fails, inspect its fixed error code and version state. A final unexpected parser exception records `failed` with `parse_failed` instead of leaving the version in `processing`. For an older stuck version, use the tenant-scoped re-enqueue command above, then check the resulting version state. The stand-in runner tests use the selector loop and need no Docling model files.
+
 ## Local benchmark and image checks
 
 Use only the repository Compose project. Do not put private benchmark PDFs in Git. Run native Windows ingestion checks with the local backend worker environment and container checks against the Compose worker target with model downloads disabled at runtime. The guest page cap is 30; registered workspaces use `INGEST_MAX_PAGES` (default 100). Parse timeout defaults to 300 seconds and thread count to two. Container worker resources are capped at two CPUs and 6 GiB.

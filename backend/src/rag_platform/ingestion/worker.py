@@ -4,16 +4,14 @@ import json
 import logging
 import time
 from importlib.metadata import version
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
-from qdrant_client import QdrantClient
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from rag_platform.core.config import WorkerSettings
-from rag_platform.indexing.publisher import make_qdrant_client, publish_chunked_version
-from rag_platform.ingestion.chunker import chunker_version
 from rag_platform.ingestion.contracts import IngestPayload
 from rag_platform.ingestion.runner import IngestionFailure, copy_and_run
+from rag_platform.ingestion.versions import chunker_version
 from rag_platform.jobs.registry import (
     JobContext,
     JobDefinition,
@@ -23,6 +21,9 @@ from rag_platform.jobs.registry import (
     TransientJobError,
 )
 from rag_platform.storage.base import BlobStore
+
+if TYPE_CHECKING:
+    from qdrant_client import QdrantClient
 
 logger = logging.getLogger("rag_platform.ingestion")
 PARSER_NAME = "docling"
@@ -36,9 +37,10 @@ def register_ingestion_job(
     settings: WorkerSettings,
     qdrant_client: QdrantClient | None = None,
 ) -> None:
-    index_client = qdrant_client or make_qdrant_client(settings)
+    index_client = qdrant_client
 
-    async def ingest(context: JobContext, payload: IngestPayload) -> None:
+    async def ingest_once(context: JobContext, payload: IngestPayload) -> None:
+        nonlocal index_client
         async with context.tenant_transaction() as connection:
             row = (
                 (
@@ -75,6 +77,13 @@ def register_ingestion_job(
             metadata = dict(row)
 
         if already_chunked:
+            from rag_platform.indexing.publisher import (
+                make_qdrant_client,
+                publish_chunked_version,
+            )
+
+            if index_client is None:
+                index_client = make_qdrant_client(settings)
             await publish_chunked_version(
                 context,
                 document_id=payload.document_id,
@@ -223,6 +232,10 @@ def register_ingestion_job(
                 "failure_code": None,
             },
         )
+        from rag_platform.indexing.publisher import make_qdrant_client, publish_chunked_version
+
+        if index_client is None:
+            index_client = make_qdrant_client(settings)
         await publish_chunked_version(
             context,
             document_id=payload.document_id,
@@ -230,6 +243,34 @@ def register_ingestion_job(
             settings=settings,
             client=index_client,
         )
+
+    async def ingest(context: JobContext, payload: IngestPayload) -> None:
+        try:
+            await ingest_once(context, payload)
+        except (PermanentJobError, TransientJobError):
+            raise
+        except Exception as exc:
+            if context.attempt < MAX_ATTEMPTS:
+                raise
+            async with context.tenant_transaction() as connection:
+                await connection.execute(
+                    "UPDATE document_versions SET status='failed',failure_code='parse_failed',"
+                    "updated_at=now() WHERE id=:version",
+                    {"version": payload.version_id},
+                )
+            logger.info(
+                "document_ingestion_finished",
+                extra={
+                    "version_id": str(payload.version_id),
+                    "page_count": None,
+                    "chunk_count": 0,
+                    "profile": "light" if context.attempt > 1 else "standard",
+                    "parse_seconds": None,
+                    "peak_memory_bytes": None,
+                    "failure_code": "parse_failed",
+                },
+            )
+            raise PermanentJobError("parse_failed") from exc
 
     registry.register(
         "document.ingest",

@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections import Counter
-from importlib.metadata import version
 from typing import Any
 
 from docling_core.transforms.chunker import HybridChunker  # type: ignore[attr-defined]
@@ -32,10 +31,6 @@ def make_chunker(settings: WorkerSettings) -> HybridChunker:
     )
     model_tokenizer = ContextTokenizer(tokenizer=tokenizer, max_tokens=settings.chunk_max_tokens)
     return HybridChunker(tokenizer=model_tokenizer, repeat_table_header=True, merge_peers=True)
-
-
-def chunker_version() -> str:
-    return f"hybrid-{version('docling-core')}-rules-1"
 
 
 def _label(item: Any) -> str:

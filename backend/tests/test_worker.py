@@ -65,6 +65,8 @@ def test_worker_settings_rejects_insecure_nonlocal_database_url() -> None:
     with pytest.raises(ValueError, match="secure sslmode"):
         WorkerSettings(
             environment="production",
+            qdrant_url="https://qdrant.example",
+            qdrant_api_key=SecretStr("private-test-key"),
             worker_database_url=SecretStr("postgresql+psycopg://worker:secret@db/app"),
         )
 

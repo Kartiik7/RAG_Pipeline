@@ -51,6 +51,7 @@ from rag_platform.indexing.index import (
 )
 from rag_platform.indexing.publisher import publish_chunked_version
 from rag_platform.indexing.reconcile import reconcile_index
+from rag_platform.ingestion import worker as ingestion_worker
 from rag_platform.ingestion.contracts import IngestPayload
 from rag_platform.jobs.enqueue import enqueue_job
 from rag_platform.jobs.queue import (
@@ -65,6 +66,7 @@ from rag_platform.jobs.registry import (
     JobContext,
     JobDefinition,
     JobRegistry,
+    PermanentJobError,
     TransientJobError,
 )
 from rag_platform.jobs.wake import wake_worker
@@ -1574,6 +1576,72 @@ async def test_worker_chunk_writes_remain_tenant_scoped(
                     "SELECT count(*) FROM chunks WHERE tenant_id=:tenant", {"tenant": tenant_id}
                 )
             ).scalar_one() == 1
+    finally:
+        await worker_engine.dispose()
+        await delete_workspace(engine, tenant_id)
+
+
+@pytest.mark.asyncio
+async def test_ingestion_unexpected_exception_on_last_attempt_fails_version_with_fixed_code(
+    engine: AsyncEngine,
+    test_database_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tenant_id, user_id = uuid.uuid4(), uuid.uuid4()
+    document_id, version_id = uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_id, user_id, name="unexpected-ingest-final-attempt")
+    async with tenant_transaction(engine, tenant_id, user_id) as connection:
+        await connection.execute(
+            "INSERT INTO documents(id,tenant_id,title,created_by) "
+            "VALUES (:id,:tenant,'unexpected-test.pdf',:user)",
+            {"id": document_id, "tenant": tenant_id, "user": user_id},
+        )
+        await connection.execute(
+            "INSERT INTO document_versions(id,tenant_id,document_id,version_number,size_bytes,"
+            "sha256,storage_key) VALUES (:id,:tenant,:document,1,1,:sha,:key)",
+            {
+                "id": version_id,
+                "tenant": tenant_id,
+                "document": document_id,
+                "sha": bytes(32),
+                "key": f"blobs/{uuid.uuid4().hex}",
+            },
+        )
+    worker_engine = _worker_engine(test_database_url)
+
+    async def unexpected_failure(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise RuntimeError("injected unexpected runner failure")
+
+    class _Store:
+        def open_stream(self, key: str) -> bytes:
+            del key
+            return b"stand-in"
+
+    monkeypatch.setattr(ingestion_worker, "copy_and_run", unexpected_failure)
+    monkeypatch.setattr(ingestion_worker, "chunker_version", lambda: "hybrid-test-rules-1")
+    registry = JobRegistry()
+    ingestion_worker.register_ingestion_job(
+        registry, cast(Any, _Store()), _worker_settings(test_database_url)
+    )
+    handler = registry.get("document.ingest").handler
+    assert handler is not None
+    context = JobContext(worker_engine, uuid.uuid4(), tenant_id, 3, "unexpected-final-attempt")
+    try:
+        with pytest.raises(PermanentJobError) as failure:
+            await handler(
+                context,
+                IngestPayload(document_id=document_id, version_id=version_id),
+            )
+        assert failure.value.code == "parse_failed"
+        async with tenant_transaction(engine, tenant_id) as connection:
+            state = (
+                await connection.execute(
+                    "SELECT status,failure_code FROM document_versions WHERE id=:version",
+                    {"version": version_id},
+                )
+            ).one()
+        assert state == ("failed", "parse_failed")
     finally:
         await worker_engine.dispose()
         await delete_workspace(engine, tenant_id)
