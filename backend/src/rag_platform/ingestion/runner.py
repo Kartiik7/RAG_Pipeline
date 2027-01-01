@@ -68,7 +68,7 @@ def _child_environment(settings: WorkerSettings, temp_dir: Path, page_limit: int
     return env
 
 
-async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
+async def _kill_process_tree(process: subprocess.Popen[bytes]) -> None:
     if process.returncode is not None:
         return
     if sys.platform == "win32":
@@ -89,10 +89,10 @@ async def _kill_process_tree(process: asyncio.subprocess.Process) -> None:
         except ProcessLookupError:
             pass
     try:
-        await asyncio.wait_for(process.wait(), timeout=10)
-    except TimeoutError:
+        await asyncio.to_thread(process.wait, timeout=10)
+    except subprocess.TimeoutExpired:
         process.kill()
-        await process.wait()
+        await asyncio.to_thread(process.wait)
 
 
 async def run_child(
@@ -101,6 +101,7 @@ async def run_child(
     profile: str,
     page_limit: int,
     settings: WorkerSettings,
+    child_command: tuple[str, ...] | None = None,
 ) -> ChildResult:
     with tempfile.TemporaryDirectory(prefix="rag-ingest-") as temporary:
         temp_dir = Path(temporary)
@@ -108,13 +109,14 @@ async def run_child(
         creationflags = (
             getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) if sys.platform == "win32" else 0
         )
-        process = await asyncio.create_subprocess_exec(
+        command = child_command or (
             sys.executable,
             "-m",
             "rag_platform.ingestion.child",
-            str(input_path),
-            str(output_path),
-            profile,
+        )
+        process = await asyncio.to_thread(
+            subprocess.Popen,
+            (*command, str(input_path), str(output_path), profile),
             cwd=Path(__file__).resolve().parents[3],
             env=_child_environment(settings, temp_dir, page_limit),
             stdin=subprocess.DEVNULL,
@@ -124,7 +126,9 @@ async def run_child(
             creationflags=creationflags,
         )
         try:
-            await asyncio.wait_for(process.wait(), timeout=settings.ingest_parse_timeout_seconds)
+            await asyncio.wait_for(
+                asyncio.to_thread(process.wait), timeout=settings.ingest_parse_timeout_seconds
+            )
         except TimeoutError as exc:
             await _kill_process_tree(process)
             raise IngestionFailure("parse_timeout") from exc

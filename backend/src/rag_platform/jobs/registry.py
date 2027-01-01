@@ -19,6 +19,7 @@ PERMANENT_ERROR_CODES = frozenset(
         "no_text_layer",
         "too_many_pages",
         "empty_content",
+        "parse_failed",
     }
 )
 TRANSIENT_ERROR_CODES = frozenset(
