@@ -1564,6 +1564,7 @@ async def test_ingestion_unexpected_exception_on_last_attempt_fails_version_with
             return b"stand-in"
 
     monkeypatch.setattr(ingestion_worker, "copy_and_run", unexpected_failure)
+    monkeypatch.setattr(ingestion_worker, "chunker_version", lambda: "hybrid-test-rules-1")
     registry = JobRegistry()
     ingestion_worker.register_ingestion_job(
         registry, cast(Any, _Store()), _worker_settings(test_database_url)

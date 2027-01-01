@@ -17,8 +17,9 @@ from pydantic import SecretStr
 from pypdf import PdfReader
 
 from rag_platform.core.config import WorkerSettings
-from rag_platform.ingestion.chunker import chunker_version, create_chunk_records, make_chunker
+from rag_platform.ingestion.chunker import create_chunk_records, make_chunker
 from rag_platform.ingestion.contracts import ChildError, ChildResult
+from rag_platform.ingestion.versions import chunker_version
 
 ERROR_CODES = {
     "encrypted",

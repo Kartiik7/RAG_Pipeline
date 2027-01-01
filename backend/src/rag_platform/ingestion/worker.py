@@ -9,9 +9,9 @@ from typing import cast
 from sqlalchemy.exc import DBAPIError, IntegrityError
 
 from rag_platform.core.config import WorkerSettings
-from rag_platform.ingestion.chunker import chunker_version
 from rag_platform.ingestion.contracts import IngestPayload
 from rag_platform.ingestion.runner import IngestionFailure, copy_and_run
+from rag_platform.ingestion.versions import chunker_version
 from rag_platform.jobs.registry import (
     JobContext,
     JobDefinition,
