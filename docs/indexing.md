@@ -39,7 +39,7 @@ If a document/version disappears before activation, the worker removes its just-
 
 ## Capacity and local service limits
 
-`INDEX_MAX_POINTS=150000` is a soft stop before writes. It is a guard, not a claim that a particular cloud tier can hold that many points. A 384-dimensional float32 vector is 1,536 bytes before Qdrant graph and metadata overhead. At an estimated 2 KiB of contextual text per chunk, 150,000 points need about 230 MB of raw dense vectors plus 300 MB of text payload, before indexes, graph links and storage overhead. Check actual use on the target cluster before raising the ceiling.
+`INDEX_MAX_POINTS=150000` is a soft stop before writes. A 384-dimensional float32 vector is 1,536 bytes; budgeting 2 KiB for text gives an estimated 3,584 raw bytes per chunk before payload metadata, indexes, graph links, allocator overhead and replicas. The 150,000-point cap is about 538 MB of raw vector-plus-text bytes. On a 4 GB disk, raw arithmetic gives a ceiling of about 1.12 million chunks, but that is not a safe operational capacity for the 1 GB RAM tier: Qdrant indexes, graph/cache memory, metadata and the operating system are not included. Treat 150,000 as the current conservative estimate until measured against the real corpus. Qdrant Cloud was not configured, so capacity is not empirically validated.
 
 The Qdrant Cloud free tier described by the project has 0.5 vCPU, 1 GB RAM and 4 GB disk, with suspension after one week idle and deletion after four weeks. The 150,000-point cap is therefore conservative and still needs a real-corpus measurement. No Cloud cluster was contacted for this phase.
 
