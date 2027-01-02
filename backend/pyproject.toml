@@ -6,9 +6,11 @@ requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi==0.165.2",
     "boto3==1.44.20",
+    "fastembed==0.10.0",
     "httpx==0.29.0",
     "psycopg[binary]==3.3.9",
     "pydantic-settings==2.16.4",
+    "qdrant-client==1.20.1",
     "sqlalchemy==2.0.59",
     "uvicorn==0.56.0",
 ]
@@ -16,9 +18,7 @@ dependencies = [
 [dependency-groups]
 worker = [
     "docling==2.147.0",
-    "fastembed==0.10.0",
     "pypdf==7.2.0",
-    "qdrant-client==1.20.1",
     "torch==2.10.0",
     "torchvision==0.25.0",
 ]
@@ -99,5 +99,6 @@ markers = [
     "oci: tests requiring a configured development OCI bucket",
     "embed: tests requiring the real offline embedding model",
     "qdrant: tests requiring the local Qdrant service",
+    "rerank: tests requiring the real offline cross-encoder model",
     "qdrant_cloud: tests requiring an explicitly configured Qdrant Cloud cluster",
 ]

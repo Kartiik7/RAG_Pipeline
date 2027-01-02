@@ -10,7 +10,7 @@
 
 For local setup failures, see the [troubleshooting runbook](troubleshooting.md).
 
-The dependency lock excludes package releases uploaded after 17 December 2026 so that newly released dependencies are not selected before they have aged for 14 days. Qdrant 1.20.4 is pinned because it is an explicit Phase 1 choice. Phase 8 adds worker-only `fastembed==0.10.0` and `qdrant-client==1.20.1`; both are pinned in `backend/pyproject.toml` and `backend/uv.lock`.
+The dependency lock excludes package releases uploaded after 17 December 2026 so that newly released dependencies are not selected before they have aged for 14 days. Qdrant 1.20.4 is pinned because it is an explicit Phase 1 choice. Phase 9 moves the already-pinned `fastembed==0.10.0` and `qdrant-client==1.20.1` into the default dependency set for API retrieval. Worker-only Docling and PyTorch remain in the worker group. See [retrieval.md](retrieval.md).
 
 Phase 6 adds `boto3==1.44.20` (PyPI release 7 December 2026; Apache-2.0; universal `py3-none-any` wheel, so Arm64-compatible) and dev-only `moto[s3]==5.2.6` (23 November 2026; Apache-2.0; universal wheel, so Arm64-compatible). Both met the 14-day rule when selected on 27 December. The production boto3/botocore/s3transfer/jmespath files add about 23 MB installed to the Python environment; Moto is dev-only and does not enter the production image.
 
@@ -114,7 +114,7 @@ When switching the local database from PostgreSQL 17 to 18, run `docker compose 
 
 The `app` profile also starts the separate durable-job worker. Its wake listener is exposed only on the Compose network, never published to the host. API and worker share the `blob_data` volume. Local filesystem storage is the default; production requires OCI. For local processes, set `PYTHONPATH=src`, then start the worker from `backend` with `uv run --env-file ../.env python -m rag_platform.worker`; use the same absolute `BLOB_LOCAL_ROOT` for API and worker, and set `WORKER_WAKE_ADDRESS=127.0.0.1:8765` for prompt local deletion. See [`worker.md`](worker.md) and [`documents.md`](documents.md).
 
-Phase 8 keeps Qdrant credentials only in worker settings; Compose uses its internal `qdrant:6333` hostname. Apply the current migrations and run the capability and indexing tests from `backend`:
+Phase 8 keeps Qdrant credentials in service settings; Compose uses its internal `qdrant:6333` hostname. Apply the current migrations and run the capability and indexing tests from `backend`:
 
 ```powershell
 uv run --env-file ../.env alembic upgrade head

@@ -9,6 +9,8 @@ from sqlalchemy.engine import make_url
 Environment = Literal["local", "test", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 BlobStoreKind = Literal["local", "oci"]
+FusionMethod = Literal["rrf", "dbsf"]
+RerankerChoice = Literal["minilm", "none"]
 
 
 class Settings(BaseSettings):
@@ -58,6 +60,29 @@ class Settings(BaseSettings):
     upload_rate_limit_per_minute: int = 10
     blob_orphan_grace_seconds: int = 24 * 60 * 60
     blob_reconcile_delete_ceiling: int = 100
+    qdrant_url: str = "http://127.0.0.1:6333"
+    qdrant_api_key: SecretStr | None = None
+    qdrant_collection_alias: str = "chunks_active"
+    qdrant_timeout_seconds: int = 15
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    embedding_model_path: str = ".data/models/embedding"
+    embedding_batch_size: int = 32
+    embedding_threads: int = 2
+    reranker_model_path: str = ".data/models/reranker"
+    retrieval_dense_k: int = 30
+    retrieval_bm25_k: int = 30
+    retrieval_fused_k: int = 20
+    retrieval_final_k: int = 6
+    retrieval_context_tokens: int = 3000
+    fusion_method: FusionMethod = "rrf"
+    rrf_k: int | None = None
+    rrf_weights: str | None = None
+    reranker: RerankerChoice = "minilm"
+    rerank_max_candidates: int = 20
+    retrieval_timeout_seconds: int = 10
+    retrieval_concurrency: int = 2
+    retrieval_busy_wait_seconds: float = 2.0
+    query_max_chars: int = 1000
 
     @field_validator(
         "database_pool_size",
@@ -100,6 +125,18 @@ class Settings(BaseSettings):
         "upload_rate_limit_per_minute",
         "blob_orphan_grace_seconds",
         "blob_reconcile_delete_ceiling",
+        "qdrant_timeout_seconds",
+        "embedding_batch_size",
+        "embedding_threads",
+        "retrieval_dense_k",
+        "retrieval_bm25_k",
+        "retrieval_fused_k",
+        "retrieval_final_k",
+        "retrieval_context_tokens",
+        "rerank_max_candidates",
+        "retrieval_timeout_seconds",
+        "retrieval_concurrency",
+        "query_max_chars",
     )
     @classmethod
     def positive_auth_setting(cls, value: int) -> int:
@@ -135,6 +172,35 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_database_settings(self) -> "Settings":
+        if self.retrieval_busy_wait_seconds <= 0:
+            raise ValueError("Retrieval busy wait must be positive.")
+        if self.rrf_k is not None and self.rrf_k <= 0:
+            raise ValueError("RRF_K must be positive when set.")
+        if self.rrf_weights is not None:
+            try:
+                weights = tuple(float(value.strip()) for value in self.rrf_weights.split(","))
+            except ValueError as exc:
+                raise ValueError("RRF_WEIGHTS must contain two positive numbers.") from exc
+            if len(weights) != 2 or any(value <= 0 for value in weights):
+                raise ValueError("RRF_WEIGHTS must contain two positive numbers.")
+        qdrant_url = urlsplit(self.qdrant_url)
+        if (
+            qdrant_url.scheme not in {"http", "https"}
+            or not qdrant_url.hostname
+            or qdrant_url.username is not None
+            or qdrant_url.password is not None
+            or qdrant_url.query
+            or qdrant_url.fragment
+        ):
+            raise ValueError("QDRANT_URL must be an HTTP origin without credentials or query data.")
+        if self.environment not in ("local", "test") and qdrant_url.scheme != "https":
+            raise ValueError("QDRANT_URL must use HTTPS outside local and test.")
+        if not self.qdrant_collection_alias.strip() or not self.embedding_model.strip():
+            raise ValueError("Qdrant alias and embedding model must be nonempty.")
+        if self.environment == "production" and (
+            self.qdrant_api_key is None or not self.qdrant_api_key.get_secret_value()
+        ):
+            raise ValueError("Production requires QDRANT_API_KEY.")
         if self.environment != "test" and self.database_url is None:
             raise ValueError("DATABASE_URL is required outside test environment.")
         if self.database_url is not None:

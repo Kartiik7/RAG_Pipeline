@@ -4,6 +4,7 @@
 
 .venv/
 .venv-ci/
+.venv-ci-*/
 **/.venv/
 __pycache__/
 *.py[cod]

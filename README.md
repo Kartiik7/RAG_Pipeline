@@ -41,7 +41,7 @@ Open `http://127.0.0.1:8000/api/livez`. Interactive API documentation is at `htt
 
 For the frontend, run Vite at `http://localhost:5173`; its `/api` proxy forwards to this API. See the [frontend guide](docs/frontend.md).
 
-Phase 6 adds authenticated PDF upload, listing, download, versioning, deletion and private blob cleanup. Phase 7 parses and chunks PDFs, and Phase 8 embeds and publishes ready versions into Qdrant while PostgreSQL remains the active-version gate. See the [document lifecycle guide](docs/documents.md), [ingestion guide](docs/ingestion.md) and [indexing guide](docs/indexing.md) for operations and the Windows smoke checklist.
+Phase 6 adds authenticated PDF upload, listing, download, versioning, deletion and private blob cleanup. Phase 7 parses and chunks PDFs, Phase 8 embeds and publishes ready versions into Qdrant, and Phase 9 adds internal tenant-safe retrieval while PostgreSQL remains the active-version gate. See the [document lifecycle guide](docs/documents.md), [ingestion guide](docs/ingestion.md), [indexing guide](docs/indexing.md) and [retrieval guide](docs/retrieval.md).
 
 ## Local services and container
 

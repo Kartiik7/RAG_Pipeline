@@ -141,7 +141,7 @@ jobs:
       - run: uv run --locked --group worker ruff check src tests
       - run: uv run --locked --group worker ruff format --check src tests
       - run: uv run --locked --group worker mypy src tests
-      - run: uv run --locked --group worker pytest -m "not ingest and not embed and not qdrant and not qdrant_cloud"
+      - run: uv run --locked --group worker pytest -m "not ingest and not embed and not qdrant and not qdrant_cloud and not rerank"
 
   index-tests:
     name: Qdrant index tests
@@ -198,6 +198,47 @@ jobs:
       - run: uv run --locked --group worker python scripts/download_embedding_model.py .data/models/embedding
       - run: uv run --locked --group worker pytest -m ingest
       - run: uv run --locked --group worker pytest -m embed -rs -p no:cacheprovider
+
+  reranker-tests:
+    name: Offline cross-encoder retrieval
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.0"
+          enable-cache: true
+      - run: uv sync --locked --group dev
+      - run: uv run --locked --group dev python scripts/download_reranker_model.py .data/models/reranker
+      - run: uv run --locked --group dev pytest -m rerank -rs -p no:cacheprovider --ignore=tests/test_ingestion.py
+
+  api-runtime-smoke:
+    name: API offline runtime smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          platforms: linux/amd64
+          target: api
+          push: false
+          load: true
+          tags: rag-platform:api-runtime-smoke
+      - name: Assert API packages and start offline
+        run: >-
+          docker run --rm --network none -e ENVIRONMENT=test rag-platform:api-runtime-smoke
+          python -c "import importlib.util; from fastapi.testclient import TestClient; from rag_platform.main import create_default_app; required=('onnxruntime','fastembed','qdrant_client'); forbidden=('docling','docling_core','torch','transformers'); assert all(importlib.util.find_spec(n) for n in required); assert not any(importlib.util.find_spec(n) for n in forbidden); app=create_default_app(); client=TestClient(app); response=client.get('/api/livez'); assert response.status_code == 200, response.status_code; import rag_platform.retrieval"
 
   image:
     name: ${{ matrix.target }} image
