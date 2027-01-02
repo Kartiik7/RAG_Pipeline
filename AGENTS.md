@@ -22,5 +22,6 @@
 - Workers must use leases, heartbeat, and attempt/owner fencing; stay idle without database polling; and wake only through the private coalesced signal or scheduled sweep.
 - Qdrant has no row-level security. Every tenant-scoped point filter must come from `tenant_filter` and include a tenant; BM25 scoring must pass the same tenant corpus through `tenant_idf_params`. Only index reconciliation may scroll across tenants, and its PostgreSQL checks must use `tenant_transaction` per tenant.
 - Keep embeddings document-side and configurable until E4; bake and verify model files and run the worker offline. PostgreSQL `documents.active_version_id` gates all future reads; do not add search/retrieval endpoints before Phase 9.
+- Phase 9 retrieval is an internal service with no HTTP search route. Recheck every Qdrant candidate under the tenant's PostgreSQL transaction and keep every Qdrant query tenant-filtered.
 - Frontend code must keep session, CSRF and personal data in memory only; never use browser storage or render server strings as HTML.
 - Keep frontend requests same-origin and do not add third-party runtime origins, scripts, fonts, analytics, or packages outside the active phase's approved list.

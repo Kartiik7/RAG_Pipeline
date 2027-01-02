@@ -68,6 +68,7 @@ class Settings(BaseSettings):
     embedding_model_path: str = ".data/models/embedding"
     embedding_batch_size: int = 32
     embedding_threads: int = 2
+    reranker_model_path: str = ".data/models/reranker"
     retrieval_dense_k: int = 30
     retrieval_bm25_k: int = 30
     retrieval_fused_k: int = 20

@@ -1,5 +1,7 @@
 # Indexing and publishing (Phase 8)
 
+Phase 9 reads the active collection through the internal retrieval service. See [retrieval.md](retrieval.md) for tenant-filtered hybrid search, PostgreSQL visibility checks, model options, and local developer tools.
+
 Phase 8 continues each `document.ingest` job from PostgreSQL `chunked` state through embeddings and Qdrant. It publishes the new version only after every point has been written and verified. PostgreSQL remains the authority for which version is active.
 
 ## Collection and payload

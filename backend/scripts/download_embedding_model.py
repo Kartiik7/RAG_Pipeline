@@ -26,6 +26,8 @@ def download_embedding_model(model_path: Path, model_name: str) -> None:
     spec = MODEL_CATALOG.get(model_name)
     if spec is None:
         raise ValueError("The configured embedding model has no pinned offline artifact.")
+    if spec.artifact_subdir:
+        model_path /= spec.artifact_subdir
     model_path.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="rag-embedding-model-") as cache_dir:
         snapshot = Path(

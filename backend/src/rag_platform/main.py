@@ -82,6 +82,11 @@ def create_app(
     configure_logging(settings.log_level)
     engine = create_database_engine(settings)
     blob_store = create_blob_store(settings)
+    retrieval_service = None
+    if engine is not None:
+        from rag_platform.retrieval.service import RetrievalService
+
+        retrieval_service = RetrievalService(engine, settings)
     job_registry = JobRegistry()
     job_registry.register("document.delete", JobDefinition(DeletePayload, timeout_seconds=120))
     job_registry.register(
@@ -91,12 +96,19 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        warm_task: asyncio.Task[None] | None = None
         if engine is not None and _running_loop_class_name() == "ProactorEventLoop":
             logger.error(
                 "Unsupported ProactorEventLoop; start uvicorn with "
                 "--loop asyncio:SelectorEventLoop."
             )
-        yield
+        if retrieval_service is not None and settings.environment == "production":
+            warm_task = asyncio.create_task(retrieval_service.warm_models())
+        try:
+            yield
+        finally:
+            if warm_task is not None and not warm_task.done():
+                warm_task.cancel()
         if engine is not None:
             await engine.dispose()
 
@@ -113,6 +125,7 @@ def create_app(
     app.state.engine = engine
     app.state.blob_store = blob_store
     app.state.job_registry = job_registry
+    app.state.retrieval_service = retrieval_service
     limiter = SlidingWindowLimiter()
     app.state.limiter = limiter
     app.add_middleware(

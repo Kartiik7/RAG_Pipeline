@@ -8,6 +8,8 @@ from docling.utils.model_downloader import download_models
 from download_embedding_model import download_embedding_model
 from transformers import AutoTokenizer
 
+from rag_platform.indexing.embeddings import MODEL_CATALOG
+
 TOKENIZER = "BAAI/bge-small-en-v1.5"
 TOKENIZER_REVISION = "5c38ec7c405ec4b44b94cc5a9bb96e735b38267a"  # gitleaks:allow
 
@@ -32,9 +34,11 @@ def main() -> None:
     tokenizer_path = root / "tokenizer"
     tokenizer = AutoTokenizer.from_pretrained(TOKENIZER, revision=TOKENIZER_REVISION)
     tokenizer.save_pretrained(tokenizer_path)
-    download_embedding_model(
-        root / "embedding", os.environ.get("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
-    )
+    model_name = os.environ.get("EMBEDDING_MODEL", "BAAI/bge-small-en-v1.5")
+    spec = MODEL_CATALOG.get(model_name)
+    if spec is None:
+        raise ValueError("The configured embedding model has no pinned offline artifact.")
+    download_embedding_model(root / "embedding", model_name)
 
 
 if __name__ == "__main__":

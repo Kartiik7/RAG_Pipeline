@@ -6,9 +6,13 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 
 FROM uv-base AS api-builder
+ARG EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv
 RUN uv sync --locked --no-dev --no-install-project --compile-bytecode
 COPY src ./src
+COPY scripts ./scripts
+RUN EMBEDDING_MODEL=${EMBEDDING_MODEL} /opt/venv/bin/python scripts/download_embedding_model.py /opt/models/embedding
+RUN /opt/venv/bin/python scripts/download_reranker_model.py /opt/models/reranker
 
 FROM uv-base AS worker-builder
 ARG EMBEDDING_MODEL=BAAI/bge-small-en-v1.5
@@ -31,8 +35,13 @@ RUN groupadd --system --gid 10001 app \
 USER app:app
 
 FROM runtime-base AS api
+ENV HF_HUB_OFFLINE=1 \
+    TRANSFORMERS_OFFLINE=1 \
+    EMBEDDING_MODEL_PATH=/opt/models/embedding \
+    RERANKER_MODEL_PATH=/opt/models/reranker
 COPY --from=api-builder /opt/venv /opt/venv
 COPY --from=api-builder /app/src ./src
+COPY --from=api-builder --chown=root:root /opt/models /opt/models
 EXPOSE 8000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
     CMD ["python", "-c", "from urllib.request import urlopen; response = urlopen('http://127.0.0.1:8000/api/livez', timeout=2); raise SystemExit(0 if response.status == 200 else 1)"]

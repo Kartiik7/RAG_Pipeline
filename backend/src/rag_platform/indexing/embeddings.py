@@ -8,8 +8,6 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Protocol, cast
 
-from rag_platform.core.config import WorkerSettings
-
 MODEL_REVISION = "aa8f8b060edb00e03bfdd08813a2949946c8ba55"
 MODEL_REPOSITORY = "Qdrant/bge-small-en-v1.5-onnx-Q"
 MODEL_FILES = (
@@ -32,6 +30,9 @@ class ModelSpec:
     token_limit: int
     license: str
     files: tuple[str, ...]
+    query_instruction: str = ""
+    artifact_subdir: str = ""
+    query_method: str = "query_embed"
 
 
 MODEL_CATALOG: dict[str, ModelSpec] = {
@@ -43,7 +44,26 @@ MODEL_CATALOG: dict[str, ModelSpec] = {
         token_limit=512,
         license="MIT",
         files=MODEL_FILES,
-    )
+        query_instruction="",
+    ),
+    "sentence-transformers/all-MiniLM-L6-v2": ModelSpec(
+        name="sentence-transformers/all-MiniLM-L6-v2",
+        repository="Qdrant/all-MiniLM-L6-v2-onnx",
+        revision="d13954661f83248295ba75c1ed411eef3b7b936e",
+        dimension=384,
+        token_limit=256,
+        license="Apache-2.0",
+        files=(
+            "config.json",
+            "model.onnx",
+            "special_tokens_map.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "vocab.txt",
+        ),
+        query_instruction="",
+        artifact_subdir="all-minilm-l6-v2",
+    ),
 }
 
 
@@ -76,6 +96,15 @@ class Embedder(Protocol):
 
     def embed(self, texts: list[str]) -> EmbeddingResult: ...
 
+    def embed_query(self, query: str) -> EmbeddingResult: ...
+
+
+class EmbeddingSettings(Protocol):
+    embedding_model: str
+    embedding_model_path: str
+    embedding_threads: int
+    embedding_batch_size: int
+
 
 def file_sha256(path: Path) -> str:
     digest = hashlib.sha256()
@@ -99,6 +128,8 @@ def verify_model_manifest(model_name: str, model_path: Path) -> tuple[ModelSpec,
             or manifest.get("dimension") != spec.dimension
             or manifest.get("token_limit") != spec.token_limit
             or manifest.get("license") != spec.license
+            or manifest.get("query_instruction") != spec.query_instruction
+            or manifest.get("query_method") != spec.query_method
             or not isinstance(manifest.get("files"), dict)
             or set(manifest["files"]) != set(spec.files)
         ):
@@ -159,6 +190,22 @@ class FastEmbedder:
         return self._spec.dimension
 
     def embed(self, texts: list[str]) -> EmbeddingResult:
+        return self._embed(texts, query=False)
+
+    def embed_query(self, query: str) -> EmbeddingResult:
+        return self._embed([self._spec.query_instruction + query], query=True)
+
+    def count_tokens(self, text: str) -> int:
+        return len(self._tokenizer.encode(text).ids)
+
+    def truncate_text(self, text: str, token_limit: int) -> tuple[str, int]:
+        if token_limit < 1:
+            raise ValueError("Token limit must be positive.")
+        ids = self._tokenizer.encode(text).ids[:token_limit]
+        truncated = self._tokenizer.decode(ids)
+        return truncated, len(self._tokenizer.encode(truncated).ids)
+
+    def _embed(self, texts: list[str], *, query: bool) -> EmbeddingResult:
         if any(not text.strip() for text in texts):
             raise EmbeddingFailure()
         try:
@@ -166,13 +213,10 @@ class FastEmbedder:
                 len(self._tokenizer.encode(text).ids) > self._spec.token_limit for text in texts
             ):
                 raise EmbeddingFailure()
+            embed = self._model.query_embed if query else self._model.passage_embed
             vectors = [
                 [float(value) for value in vector]
-                for vector in self._model.passage_embed(
-                    texts,
-                    batch_size=self._batch_size,
-                    parallel=None,
-                )
+                for vector in embed(texts, batch_size=self._batch_size, parallel=None)
             ]
         except EmbeddingFailure:
             raise
@@ -196,10 +240,16 @@ def _load_embedder(model_name: str, model_path: str, threads: int, batch_size: i
     )
 
 
-def load_embedder(settings: WorkerSettings) -> FastEmbedder:
+def load_embedder(settings: EmbeddingSettings) -> FastEmbedder:
+    spec = MODEL_CATALOG.get(settings.embedding_model)
+    if spec is None:
+        raise EmbeddingFailure()
+    model_path = Path(settings.embedding_model_path)
+    if spec.artifact_subdir:
+        model_path /= spec.artifact_subdir
     return _load_embedder(
         settings.embedding_model,
-        settings.embedding_model_path,
+        str(model_path),
         settings.embedding_threads,
         settings.embedding_batch_size,
     )
@@ -239,6 +289,16 @@ class FakeEmbedder:
             vectors.append([value / norm for value in values])
         return EmbeddingResult(vectors, self.model_name, self.revision, self.dimension)
 
+    def embed_query(self, query: str) -> EmbeddingResult:
+        return self.embed([query])
+
+    def count_tokens(self, text: str) -> int:
+        return len(text.split())
+
+    def truncate_text(self, text: str, token_limit: int) -> tuple[str, int]:
+        words = text.split()[:token_limit]
+        return " ".join(words), len(words)
+
 
 def _manifest_payload(spec: ModelSpec, hashes: dict[str, str]) -> dict[str, Any]:
     return {
@@ -248,5 +308,7 @@ def _manifest_payload(spec: ModelSpec, hashes: dict[str, str]) -> dict[str, Any]
         "dimension": spec.dimension,
         "token_limit": spec.token_limit,
         "license": spec.license,
+        "query_instruction": spec.query_instruction,
+        "query_method": spec.query_method,
         "files": hashes,
     }
