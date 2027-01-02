@@ -18,6 +18,7 @@ from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
 from psycopg import sql
 from pydantic import BaseModel, SecretStr
+from qdrant_client import QdrantClient, models
 from sqlalchemy import event, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
@@ -40,6 +41,16 @@ from rag_platform.db.transactions import (
     tenant_transaction,
     user_transaction,
 )
+from rag_platform.documents.worker import DeleteDocumentPayload, register_document_jobs
+from rag_platform.indexing.embeddings import FakeEmbedder
+from rag_platform.indexing.index import (
+    collection_name,
+    count_version,
+    ensure_collection,
+    tenant_filter,
+)
+from rag_platform.indexing.publisher import publish_chunked_version
+from rag_platform.indexing.reconcile import reconcile_index
 from rag_platform.ingestion import worker as ingestion_worker
 from rag_platform.ingestion.contracts import IngestPayload
 from rag_platform.jobs.enqueue import enqueue_job
@@ -51,7 +62,13 @@ from rag_platform.jobs.queue import (
     recover_expired_leases,
     schedule_retry,
 )
-from rag_platform.jobs.registry import JobContext, JobDefinition, JobRegistry, PermanentJobError
+from rag_platform.jobs.registry import (
+    JobContext,
+    JobDefinition,
+    JobRegistry,
+    PermanentJobError,
+    TransientJobError,
+)
 from rag_platform.jobs.wake import wake_worker
 from rag_platform.main import create_app
 from rag_platform.worker.runtime import WorkerRuntime
@@ -1113,6 +1130,36 @@ async def test_role_privileges_and_tenant_table_guard(engine: AsyncEngine) -> No
                 text("SELECT has_column_privilege('rag_worker', 'jobs', :column, 'UPDATE')"),
                 {"column": column},
             )
+        for column in (
+            "embedding_model",
+            "embedding_revision",
+            "embedding_dimension",
+            "collection_name",
+            "indexed_at",
+        ):
+            assert await connection.scalar(
+                text(
+                    "SELECT has_column_privilege('rag_worker', 'document_versions', :column, "
+                    "'UPDATE')"
+                ),
+                {"column": column},
+            )
+            assert not await connection.scalar(
+                text(
+                    "SELECT has_column_privilege('rag_app', 'document_versions', :column, 'UPDATE')"
+                ),
+                {"column": column},
+            )
+        for column in ("active_version_id", "updated_at"):
+            assert await connection.scalar(
+                text("SELECT has_column_privilege('rag_worker', 'documents', :column, 'UPDATE')"),
+                {"column": column},
+            )
+        for column in ("tenant_id", "title", "deleted_at"):
+            assert not await connection.scalar(
+                text("SELECT has_column_privilege('rag_worker', 'documents', :column, 'UPDATE')"),
+                {"column": column},
+            )
         assert not await connection.scalar(
             text("SELECT has_table_privilege(current_user, 'identities', 'DELETE')")
         )
@@ -1122,7 +1169,15 @@ async def test_role_privileges_and_tenant_table_guard(engine: AsyncEngine) -> No
                    WHERE schemaname='public' AND 'rag_worker'=ANY(roles)"""
             )
         )
-        assert cross_tenant_policy_tables([tuple(row) for row in worker_policies.all()]) == {"jobs"}
+        policy_rows = [tuple(row) for row in worker_policies.all()]
+        assert cross_tenant_policy_tables(policy_rows) == {"jobs"}
+        document_update = next(
+            row for row in policy_rows if row[0] == "documents" and row[1] and row[2]
+        )
+        assert "current_tenant_id()" in document_update[1]
+        assert "current_tenant_id()" in document_update[2]
+        assert "demo" in document_update[1]
+        assert "demo" in document_update[2]
 
 
 @pytest.mark.asyncio
@@ -2385,3 +2440,377 @@ async def test_documents_are_forced_tenant_rls_and_demo_writes_are_rejected(
             "SELECT has_column_privilege('rag_app','stored_blobs','size_bytes','UPDATE')"
         )
         assert not size_update.scalar_one()
+
+
+@pytest.mark.asyncio
+async def test_worker_can_publish_only_within_its_tenant(
+    engine: AsyncEngine,
+    test_database_url: str,
+) -> None:
+    tenant_a, tenant_b = uuid.uuid4(), uuid.uuid4()
+    user_a, user_b = uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_a, user_a, name="index publish A")
+    await create_workspace(engine, tenant_b, user_b, name="index publish B")
+
+    records: list[tuple[uuid.UUID, uuid.UUID]] = []
+    for tenant_id, user_id in ((tenant_a, user_a), (tenant_b, user_b)):
+        async with tenant_transaction(engine, tenant_id, user_id) as connection:
+            document_id = cast(
+                uuid.UUID,
+                (
+                    await connection.execute(
+                        "INSERT INTO documents(tenant_id,title,created_by) "
+                        "VALUES (:tenant,'publish.pdf',:user) RETURNING id",
+                        {"tenant": tenant_id, "user": user_id},
+                    )
+                ).scalar_one(),
+            )
+            version_id = cast(
+                uuid.UUID,
+                (
+                    await connection.execute(
+                        "INSERT INTO document_versions(tenant_id,document_id,version_number,"
+                        "size_bytes,sha256,storage_key) VALUES (:tenant,:document,1,8,:sha,:key) "
+                        "RETURNING id",
+                        {
+                            "tenant": tenant_id,
+                            "document": document_id,
+                            "sha": bytes([len(records) + 1]) * 32,
+                            "key": "blobs/" + uuid.uuid4().hex,
+                        },
+                    )
+                ).scalar_one(),
+            )
+            records.append((document_id, version_id))
+
+    worker = _worker_engine(test_database_url)
+    try:
+        async with tenant_transaction(worker, tenant_a) as connection:
+            version_update = await connection.execute(
+                "UPDATE document_versions SET status='ready',embedding_model=:model,"
+                "embedding_revision=:revision,embedding_dimension=384,collection_name=:collection,"
+                "indexed_at=now(),updated_at=now() WHERE id=:version",
+                {
+                    "model": "BAAI/bge-small-en-v1.5",
+                    "revision": "test-revision",
+                    "collection": "chunks-bge-small-en-v1.5-s1",
+                    "version": records[0][1],
+                },
+            )
+            assert version_update.rowcount == 1
+            document_update = await connection.execute(
+                "UPDATE documents SET active_version_id=:version,updated_at=now() "
+                "WHERE id=:document",
+                {"version": records[0][1], "document": records[0][0]},
+            )
+            assert document_update.rowcount == 1
+            cross_tenant_update = await connection.execute(
+                "UPDATE documents SET active_version_id=:version WHERE id=:document",
+                {"version": records[1][1], "document": records[1][0]},
+            )
+            assert cross_tenant_update.rowcount == 0
+
+        async with tenant_transaction(engine, tenant_a) as connection:
+            state = (
+                await connection.execute(
+                    "SELECT d.active_version_id,v.status,v.embedding_dimension "
+                    "FROM documents d JOIN document_versions v ON v.id=d.active_version_id "
+                    "WHERE d.id=:document",
+                    {"document": records[0][0]},
+                )
+            ).one()
+            assert state == (records[0][1], "ready", 384)
+    finally:
+        await worker.dispose()
+        await delete_workspace(engine, tenant_a)
+        await delete_workspace(engine, tenant_b)
+
+
+@pytest.mark.asyncio
+@pytest.mark.qdrant
+async def test_publishing_crash_prefixes_resume_without_exposing_partial_version(
+    engine: AsyncEngine,
+    test_database_url: str,
+) -> None:
+    tenant_id, user_id, document_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_id, user_id, name="index-publish-crashes")
+    worker = _worker_engine(test_database_url)
+    key = os.environ.get("QDRANT_API_KEY")
+    client = QdrantClient(
+        url=os.environ.get("QDRANT_URL", "http://127.0.0.1:6333"),
+        api_key=key,
+        timeout=5,
+    )
+    settings = _worker_settings(test_database_url).model_copy(
+        update={
+            "qdrant_url": os.environ.get("QDRANT_URL", "http://127.0.0.1:6333"),
+            "qdrant_api_key": SecretStr(key) if key else None,
+            "qdrant_collection_alias": f"test-active-{uuid.uuid4().hex}",
+            "index_max_points": 100,
+        }
+    )
+    embedder = FakeEmbedder()
+    physical_collection = collection_name(embedder.model_name)
+    context = JobContext(worker, uuid.uuid4(), tenant_id, 1, "publish-test")
+    active_version: uuid.UUID | None = None
+
+    async def insert_chunked(version_number: int) -> uuid.UUID:
+        version_id = uuid.uuid4()
+        if version_number == 1:
+            async with tenant_transaction(engine, tenant_id, user_id) as connection:
+                await connection.execute(
+                    "INSERT INTO documents(id,tenant_id,title,created_by) "
+                    "VALUES (:id,:tenant,'index-test.pdf',:user)",
+                    {"id": document_id, "tenant": tenant_id, "user": user_id},
+                )
+        async with tenant_transaction(engine, tenant_id, user_id) as connection:
+            await connection.execute(
+                "INSERT INTO document_versions(id,tenant_id,document_id,version_number,size_bytes,"
+                "sha256,storage_key) VALUES (:id,:tenant,:document,:number,1,:sha,:key)",
+                {
+                    "id": version_id,
+                    "tenant": tenant_id,
+                    "document": document_id,
+                    "number": version_number,
+                    "sha": bytes([version_number]) * 32,
+                    "key": f"blobs/{uuid.uuid4().hex}",
+                },
+            )
+        async with tenant_transaction(worker, tenant_id) as connection:
+            await connection.execute(
+                """UPDATE document_versions SET status='chunked',parser_name='docling',
+                       parser_version='test',parser_profile='standard',chunker_version='test',
+                       chunker_config='{}'::jsonb,page_count=1,chunk_count=1,processed_at=now()
+                   WHERE id=:id""",
+                {
+                    "id": version_id,
+                },
+            )
+            await connection.execute(
+                """INSERT INTO chunks(
+                       tenant_id,document_id,version_id,chunk_index,text,token_count,
+                       page_start,page_end,section_path,kind)
+                   VALUES (:tenant,:document,:version,0,:text,5,1,1,ARRAY['Intro'],'paragraph')""",
+                {
+                    "tenant": tenant_id,
+                    "document": document_id,
+                    "version": version_id,
+                    "text": f"Intro\nindexable passage number {version_number}",
+                },
+            )
+        return version_id
+
+    try:
+        for version_number, crash_after in enumerate(
+            [
+                None,
+                "after_upsert",
+                "after_count_verification",
+                "after_searchable",
+                "after_activation",
+                "after_retirement",
+            ],
+            start=1,
+        ):
+            version_id = await insert_chunked(version_number)
+
+            class CrashInjected(RuntimeError):
+                pass
+
+            def checkpoint(stage: str, target: str | None = crash_after) -> None:
+                if stage == target:
+                    raise CrashInjected(stage)
+
+            if crash_after is not None:
+                with pytest.raises(CrashInjected):
+                    await publish_chunked_version(
+                        context,
+                        document_id=document_id,
+                        version_id=version_id,
+                        settings=settings,
+                        client=client,
+                        embedder=embedder,
+                        checkpoint=checkpoint,
+                    )
+                async with tenant_transaction(engine, tenant_id) as connection:
+                    pointer = (
+                        await connection.execute(
+                            "SELECT active_version_id FROM documents WHERE id=:document",
+                            {"document": document_id},
+                        )
+                    ).scalar_one_or_none()
+                    assert pointer == (
+                        version_id
+                        if crash_after in {"after_activation", "after_retirement"}
+                        else active_version
+                    )
+
+            await publish_chunked_version(
+                context,
+                document_id=document_id,
+                version_id=version_id,
+                settings=settings,
+                client=client,
+                embedder=embedder,
+            )
+            async with tenant_transaction(engine, tenant_id) as connection:
+                state = (
+                    await connection.execute(
+                        "SELECT d.active_version_id,v.status FROM documents d "
+                        "JOIN document_versions v ON v.id=:version WHERE d.id=:document",
+                        {"document": document_id, "version": version_id},
+                    )
+                ).one()
+                assert state == (version_id, "ready")
+            assert count_version(client, physical_collection, tenant_id, version_id) == 1
+            if active_version is not None:
+                assert count_version(client, physical_collection, tenant_id, active_version) == 0
+            active_version = version_id
+
+        class _Store:
+            def __init__(self) -> None:
+                self.deleted: list[str] = []
+
+            async def delete(self, key: str) -> None:
+                self.deleted.append(key)
+
+        store = _Store()
+        down_client = QdrantClient(url="http://127.0.0.1:1", timeout=1)
+        delete_registry = JobRegistry()
+        register_document_jobs(delete_registry, store, settings, down_client)  # type: ignore[arg-type]
+        delete_definition = delete_registry.get("document.delete")
+        assert delete_definition.handler is not None
+        with pytest.raises(TransientJobError) as failure:
+            await delete_definition.handler(context, DeleteDocumentPayload(document_id=document_id))
+        assert failure.value.code == "index_unavailable"
+        async with tenant_transaction(engine, tenant_id) as connection:
+            assert (
+                await connection.execute(
+                    "SELECT id FROM documents WHERE id=:document", {"document": document_id}
+                )
+            ).one_or_none() is not None
+        down_client.close()
+
+        delete_registry = JobRegistry()
+        register_document_jobs(delete_registry, store, settings, client)  # type: ignore[arg-type]
+        delete_handler = delete_registry.get("document.delete").handler
+        assert delete_handler is not None
+        await delete_handler(context, DeleteDocumentPayload(document_id=document_id))
+        assert len(store.deleted) == 6
+        assert active_version is not None
+        assert count_version(client, physical_collection, tenant_id, active_version) == 0
+        async with tenant_transaction(engine, tenant_id) as connection:
+            assert (
+                await connection.execute(
+                    "SELECT id FROM documents WHERE id=:document", {"document": document_id}
+                )
+            ).one_or_none() is None
+    finally:
+        if client.collection_exists(physical_collection):
+            client.delete_collection(physical_collection)
+        client.close()
+        await worker.dispose()
+        await delete_workspace(engine, tenant_id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.qdrant
+async def test_index_reconcile_grace_period_and_deletion_ceiling(engine: AsyncEngine) -> None:
+    tenant_id, user_id, document_id = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    await create_workspace(engine, tenant_id, user_id, name="index-reconcile")
+    client = QdrantClient(
+        url=os.environ.get("QDRANT_URL", "http://127.0.0.1:6333"),
+        api_key=os.environ.get("QDRANT_API_KEY"),
+        timeout=5,
+    )
+    name = collection_name(f"reconcile/{uuid.uuid4().hex}")
+    failed_version, live_version = uuid.uuid4(), uuid.uuid4()
+    now = datetime.now(UTC)
+    try:
+        async with tenant_transaction(engine, tenant_id, user_id) as connection:
+            await connection.execute(
+                "INSERT INTO documents(id,tenant_id,title,created_by) "
+                "VALUES (:id,:tenant,'reconcile-test.pdf',:user)",
+                {"id": document_id, "tenant": tenant_id, "user": user_id},
+            )
+            for version_id, number, status, failure in (
+                (failed_version, 1, "failed", "index_failed"),
+                (live_version, 2, "pending", None),
+            ):
+                await connection.execute(
+                    "INSERT INTO document_versions(id,tenant_id,document_id,version_number,status,"
+                    "failure_code,size_bytes,sha256,storage_key) "
+                    "VALUES (:id,:tenant,:document,:number,:status,:failure,1,:sha,:key)",
+                    {
+                        "id": version_id,
+                        "tenant": tenant_id,
+                        "document": document_id,
+                        "number": number,
+                        "status": status,
+                        "failure": failure,
+                        "sha": bytes([number]) * 32,
+                        "key": f"blobs/{uuid.uuid4().hex}",
+                    },
+                )
+        ensure_collection(client, name=name, alias=None, dimension=4)
+        client.upsert(
+            name,
+            [
+                models.PointStruct(
+                    id=uuid.uuid4(),
+                    vector={"dense": [1.0, 0.0, 0.0, 0.0]},
+                    payload={
+                        "tenant_id": str(tenant_id),
+                        "document_id": str(document_id),
+                        "version_id": str(failed_version),
+                        "chunk_id": str(uuid.uuid4()),
+                        "chunk_index": index,
+                        "searchable": False,
+                        "indexed_at": now.isoformat(),
+                        "text": f"failed version passage {index}",
+                    },
+                )
+                for index in range(2)
+            ]
+            + [
+                models.PointStruct(
+                    id=uuid.uuid4(),
+                    vector={"dense": [0.0, 1.0, 0.0, 0.0]},
+                    payload={
+                        "tenant_id": str(tenant_id),
+                        "document_id": str(document_id),
+                        "version_id": str(live_version),
+                        "chunk_id": str(uuid.uuid4()),
+                        "chunk_index": 0,
+                        "searchable": False,
+                        "indexed_at": now.isoformat(),
+                        "text": "live version passage",
+                    },
+                )
+            ],
+            wait=True,
+        )
+        before_grace = await reconcile_index(engine, client, name, now=now, grace_hours=24)
+        assert before_grace["points_removed"] == 0
+        assert count_version(client, name, tenant_id, failed_version) == 2
+        client.set_payload(
+            name,
+            {"indexed_at": (now - timedelta(days=2)).isoformat()},
+            points=tenant_filter(tenant_id, version_id=failed_version),
+            wait=True,
+        )
+        ceiling = await reconcile_index(
+            engine, client, name, now=now, grace_hours=24, deletion_ceiling=1
+        )
+        assert ceiling["report_only"] is True
+        assert ceiling["ceiling_exceeded"] is True
+        assert count_version(client, name, tenant_id, failed_version) == 2
+        cleaned = await reconcile_index(engine, client, name, now=now, grace_hours=24)
+        assert cleaned["points_removed"] == 2
+        assert count_version(client, name, tenant_id, failed_version) == 0
+        assert count_version(client, name, tenant_id, live_version) == 1
+    finally:
+        if client.collection_exists(name):
+            client.delete_collection(name)
+        client.close()
+        await delete_workspace(engine, tenant_id)

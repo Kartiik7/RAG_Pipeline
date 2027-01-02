@@ -28,6 +28,8 @@ class BlockHeavyImports(importlib.abc.MetaPathFinder):
 sys.meta_path.insert(0, BlockHeavyImports())
 import rag_platform.ingestion.worker
 import rag_platform.jobs.registry
+import rag_platform.documents.worker
+import rag_platform.main
 """
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(source_root)

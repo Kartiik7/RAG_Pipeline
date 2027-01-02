@@ -8,6 +8,7 @@ from rag_platform.core.config import WorkerSettings
 from rag_platform.core.request_context import configure_logging
 from rag_platform.db.engine import create_worker_engine
 from rag_platform.documents.worker import register_document_jobs
+from rag_platform.indexing.publisher import make_qdrant_client
 from rag_platform.ingestion.worker import register_ingestion_job
 from rag_platform.jobs.registry import JobRegistry
 from rag_platform.storage import create_blob_store
@@ -25,10 +26,17 @@ def _event_loop_factory() -> asyncio.AbstractEventLoop:
 async def run_worker(settings: WorkerSettings) -> None:
     engine = create_worker_engine(settings)
     blob_store = create_blob_store(settings)
+    qdrant_client = make_qdrant_client(settings)
     registry = JobRegistry()
-    register_document_jobs(registry, blob_store)
-    register_ingestion_job(registry, blob_store, settings)
-    worker = WorkerRuntime(settings, engine, registry=registry, blob_store=blob_store)
+    register_document_jobs(registry, blob_store, settings, qdrant_client)
+    register_ingestion_job(registry, blob_store, settings, qdrant_client)
+    worker = WorkerRuntime(
+        settings,
+        engine,
+        registry=registry,
+        blob_store=blob_store,
+        index_client=qdrant_client,
+    )
     await worker.run()
 
 

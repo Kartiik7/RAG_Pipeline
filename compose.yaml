@@ -130,6 +130,19 @@ services:
       OCI_S3_SECRET_KEY: ${OCI_S3_SECRET_KEY:-}
       BLOB_ORPHAN_GRACE_SECONDS: ${BLOB_ORPHAN_GRACE_SECONDS:-86400}
       BLOB_RECONCILE_DELETE_CEILING: ${BLOB_RECONCILE_DELETE_CEILING:-100}
+      QDRANT_URL: http://qdrant:6333
+      QDRANT_API_KEY: ${QDRANT_API_KEY:?Set QDRANT_API_KEY in .env}
+      QDRANT_COLLECTION_ALIAS: ${QDRANT_COLLECTION_ALIAS:-chunks_active}
+      QDRANT_TIMEOUT_SECONDS: ${QDRANT_TIMEOUT_SECONDS:-15}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-small-en-v1.5}
+      EMBEDDING_MODEL_PATH: /opt/models/embedding
+      EMBEDDING_BATCH_SIZE: ${EMBEDDING_BATCH_SIZE:-32}
+      EMBEDDING_THREADS: ${EMBEDDING_THREADS:-2}
+      INDEX_UPSERT_BATCH: ${INDEX_UPSERT_BATCH:-128}
+      INDEX_MAX_POINTS: ${INDEX_MAX_POINTS:-150000}
+      INDEX_ORPHAN_GRACE_HOURS: ${INDEX_ORPHAN_GRACE_HOURS:-24}
+      INDEX_RECONCILE_DAYS: ${INDEX_RECONCILE_DAYS:-7}
+      INDEX_RECONCILE_MAX_DELETES: ${INDEX_RECONCILE_MAX_DELETES:-500}
     volumes:
       - blob_data:/home/app
     read_only: true
@@ -141,6 +154,8 @@ services:
       - "8765"
     depends_on:
       postgres:
+        condition: service_healthy
+      qdrant:
         condition: service_healthy
 
 volumes:

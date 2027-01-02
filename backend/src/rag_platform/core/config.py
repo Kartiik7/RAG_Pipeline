@@ -221,6 +221,19 @@ class WorkerSettings(BaseSettings):
     oci_s3_secret_key: SecretStr | None = None
     blob_orphan_grace_seconds: int = 24 * 60 * 60
     blob_reconcile_delete_ceiling: int = 100
+    qdrant_url: str = "http://127.0.0.1:6333"
+    qdrant_api_key: SecretStr | None = None
+    qdrant_collection_alias: str = "chunks_active"
+    qdrant_timeout_seconds: int = 15
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    embedding_model_path: str = ".data/models/embedding"
+    embedding_batch_size: int = 32
+    embedding_threads: int = 2
+    index_upsert_batch: int = 128
+    index_max_points: int = 150_000
+    index_orphan_grace_hours: int = 24
+    index_reconcile_days: int = 7
+    index_reconcile_max_deletes: int = 500
 
     @field_validator(
         "worker_wake_port",
@@ -233,6 +246,14 @@ class WorkerSettings(BaseSettings):
         "ingest_parse_timeout_seconds",
         "ingest_num_threads",
         "chunk_max_tokens",
+        "qdrant_timeout_seconds",
+        "embedding_batch_size",
+        "embedding_threads",
+        "index_upsert_batch",
+        "index_max_points",
+        "index_orphan_grace_hours",
+        "index_reconcile_days",
+        "index_reconcile_max_deletes",
     )
     @classmethod
     def positive_worker_setting(cls, value: int) -> int:
@@ -252,6 +273,24 @@ class WorkerSettings(BaseSettings):
             raise ValueError("WORKER_WAKE_PORT must be between 1 and 65535.")
         if self.worker_heartbeat_seconds >= self.worker_lease_seconds:
             raise ValueError("Worker heartbeat interval must be shorter than its lease.")
+        qdrant_url = urlsplit(self.qdrant_url)
+        if (
+            qdrant_url.scheme not in {"http", "https"}
+            or not qdrant_url.hostname
+            or qdrant_url.username is not None
+            or qdrant_url.password is not None
+            or qdrant_url.query
+            or qdrant_url.fragment
+        ):
+            raise ValueError("QDRANT_URL must be an HTTP origin without credentials or query data.")
+        if self.environment not in ("local", "test") and qdrant_url.scheme != "https":
+            raise ValueError("QDRANT_URL must use HTTPS outside local and test.")
+        if not self.qdrant_collection_alias.strip() or not self.embedding_model.strip():
+            raise ValueError("Qdrant collection alias and embedding model must be nonempty.")
+        if self.environment == "production" and (
+            self.qdrant_api_key is None or not self.qdrant_api_key.get_secret_value()
+        ):
+            raise ValueError("Production requires QDRANT_API_KEY.")
         if self.worker_database_url is None:
             raise ValueError("WORKER_DATABASE_URL is required.")
         url = make_url(self.worker_database_url.get_secret_value())

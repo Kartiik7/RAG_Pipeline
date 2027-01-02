@@ -7,12 +7,14 @@ from typing import Any
 from uuid import uuid4
 
 from pydantic import ValidationError
+from qdrant_client import QdrantClient
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from rag_platform.api.dependencies import purge_expired
 from rag_platform.core.config import WorkerSettings
 from rag_platform.core.database_logging import log_database_failure
 from rag_platform.db.transactions import system_transaction
+from rag_platform.indexing.reconcile import reconcile_index
 from rag_platform.jobs.enqueue import Job
 from rag_platform.jobs.queue import (
     claim_next,
@@ -93,12 +95,14 @@ class WorkerRuntime:
         registry: JobRegistry = DEFAULT_REGISTRY,
         clock: Callable[[], datetime] = utc_now,
         blob_store: BlobStore | None = None,
+        index_client: QdrantClient | None = None,
     ) -> None:
         self.settings = settings
         self.engine = engine
         self.registry = registry
         self.clock = clock
         self.blob_store = blob_store
+        self.index_client = index_client
         self.lease_owner = uuid4().hex
         self.stop_event = asyncio.Event()
         self.wake_event = asyncio.Event()
@@ -106,6 +110,7 @@ class WorkerRuntime:
         self._active_job: Job | None = None
         self._active_handler: asyncio.Task[None] | None = None
         self._last_blob_listing_sweep: datetime | None = None
+        self._last_index_sweep: datetime | None = None
 
     async def verify_role(self) -> None:
         async with system_transaction(self.engine) as connection:
@@ -194,6 +199,38 @@ class WorkerRuntime:
                 if listing_due and not counts["report_only"] and not counts["ceiling_exceeded"]:
                     self._last_blob_listing_sweep = self.clock()
                 logger.info("blob_reconciliation_completed", extra=counts)
+        if self.index_client is not None:
+            listing_due = (
+                self._last_index_sweep is None
+                or self.clock() - self._last_index_sweep
+                >= timedelta(days=self.settings.index_reconcile_days)
+            )
+            if listing_due:
+                try:
+                    collection_rows = await asyncio.to_thread(self.index_client.get_collections)
+                    collection_names = [
+                        collection.name
+                        for collection in collection_rows.collections
+                        if collection.name.startswith("chunks-")
+                    ]
+                    counts = await reconcile_index(
+                        self.engine,
+                        self.index_client,
+                        collection_names,
+                        now=self.clock(),
+                        grace_hours=self.settings.index_orphan_grace_hours,
+                        deletion_ceiling=self.settings.index_reconcile_max_deletes,
+                    )
+                    counts["collections_checked"] = len(collection_names)
+                except Exception as exc:
+                    logger.warning(
+                        "index_reconciliation_failed",
+                        extra={"exception_class": type(exc).__name__},
+                    )
+                else:
+                    if not counts["report_only"] and not counts["ceiling_exceeded"]:
+                        self._last_index_sweep = self.clock()
+                    logger.info("index_reconciliation_completed", extra=counts)
 
     async def drain(self) -> None:
         while not self.stop_event.is_set():

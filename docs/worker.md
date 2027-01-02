@@ -1,6 +1,6 @@
 # Job worker (Phase 5)
 
-Phase 5 supplies the durable queue foundation. Phase 6 registers `document.delete`, with an identifier-only document ID payload. Its tenant-scoped handler deletes each original object, its `stored_blobs` registry row, versions and document, in that order. Missing objects count as success; retrying after a crash is safe. Future handlers must define their payload, tenant access, timeout, retry rules and idempotency before registration.
+Phase 5 supplies the durable queue foundation. Phase 6 registers `document.delete`, with an identifier-only document ID payload. Phase 8 extends that handler to remove tenant-filtered Qdrant points before it deletes original objects, registry rows, versions and the document. Missing points or objects count as success; Qdrant failure leaves rows and blobs for a retry. The `document.ingest` handler now resumes `chunked` versions and publishes indexed versions as `ready`.
 
 ## State machine and timing
 
@@ -33,6 +33,8 @@ After the transaction context commits, call `await wake_worker(settings.worker_w
 The worker performs one startup recovery sweep and drains due work. After a drain it asks PostgreSQL once for the next scheduled time, then waits for that deadline, a wake byte, or the hourly sweep. It issues no database queries while idle. Polling would keep a sleeping Neon compute active and spend its compute-hour quota. Lost signals are recovered by the startup and hourly sweeps.
 
 Expired guests and unlinked object registry records are cleaned during scheduled maintenance. Blob reconciliation deletes registry-only orphans after the configured grace period and performs an aged bucket listing sweep weekly. The sweep is report-only if the registry is empty while the bucket contains objects. A per-run deletion ceiling aborts excessive cleanup; logs report counts only.
+
+Index reconciliation runs on `INDEX_RECONCILE_DAYS` (default seven). Its Qdrant scroll is the only cross-tenant point scan; PostgreSQL checks for each tenant/version use `tenant_transaction`. It removes only old points whose version is missing, deleted, failed or superseded. The deletion ceiling aborts large batches, and a majority of missing PostgreSQL rows triggers report-only mode. Logs contain counts and exception classes, never chunk text, filenames, storage keys, vectors or API keys. The worker loads the configured, baked embedding model once per process with offline flags enabled.
 
 ## Tenant access and scheduled purge
 
@@ -71,7 +73,7 @@ For Compose, `docker compose --profile app up -d --build` starts the API and wor
 ## Manual verification checklist
 
 1. Confirm local PostgreSQL is healthy, migrations are at `head`, and the worker URL uses `rag_worker`.
-2. Start the worker with the command above and confirm `worker_started` and `scheduled_purge_completed` contain counts but no payload or credentials.
+2. Start the worker with the command above and confirm `worker_started`, `scheduled_purge_completed`, `blob_reconciliation_completed` and `index_reconciliation_completed` contain counts but no payload or credentials.
 3. Press Ctrl+C on Windows and confirm a clean exit. If testing a handler, use test-only handlers; the shipped registry intentionally has none.
 4. For Compose, confirm `docker compose --profile app ps` shows both API and worker and that `docker compose port worker 8765` returns no host mapping.
 5. Keep Neon checks gated and do not use readiness probes as uptime checks; the worker's idle path makes no database calls.
