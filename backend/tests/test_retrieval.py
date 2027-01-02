@@ -125,7 +125,7 @@ def test_retrieval_and_api_import_without_worker_only_packages() -> None:
     script = """
 import importlib.abc
 import sys
-blocked = ('docling', 'docling_core', 'torch', 'torchvision', 'transformers')
+blocked = ('docling', 'docling_core', 'torch', 'torchvision', 'transformers', 'onnxruntime')
 class BlockHeavy(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
         del path, target
@@ -136,6 +136,7 @@ sys.meta_path.insert(0, BlockHeavy())
 import rag_platform.retrieval
 import rag_platform.main
 import rag_platform.documents.worker
+import rag_platform.ingestion.worker
 import rag_platform.jobs.registry
 """
     environment = os.environ.copy()

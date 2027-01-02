@@ -42,7 +42,7 @@ Dense-only and BM25-only modes are supported for ablations. A timeout, unavailab
 
 ## Models and known tokenization behavior
 
-The BGE registry entry pins the collection model and explicitly uses FastEmbed's `query_embed` method with no query instruction; document chunks use `passage_embed`. The alternate MiniLM embedding entry has the same explicit query method and is intended for collection/model ablations. The cross-encoder is `Xenova/ms-marco-MiniLM-L-6-v2` at revision `be0fb93af24801c30a71ed9d4162120437ec16fd`, loaded by FastEmbed ONNX from baked files. Runtime model downloads are disabled.
+The BGE registry entry pins the collection model and explicitly uses FastEmbed's `query_embed` method with no query instruction; document chunks use `passage_embed`. The alternate MiniLM embedding entry has the same explicit query method and is intended for collection/model ablations. These conventions were checked against installed FastEmbed 0.10.0 source: `fastembed/text/onnx_embedding.py` (model descriptions), `fastembed/text/text_embedding.py` (`query_embed`/`passage_embed`), and this repo's `indexing/embeddings.py` (`FastEmbedder._embed`). FastEmbed describes BGE prefixes as “not so necessary”; this implementation uses none. It describes `sentence-transformers/all-MiniLM-L6-v2` prefixes as “not necessary”; this implementation uses none. The cross-encoder is `Xenova/ms-marco-MiniLM-L-6-v2` at revision `be0fb93af24801c30a71ed9d4162120437ec16fd`, loaded by FastEmbed ONNX from baked files as a query/document pair scorer. Runtime model downloads are disabled.
 
 The full-text tokenizer is Qdrant's word tokenizer, so hyphenated identifiers such as `INV-2041` are split into words. This is a known Phase 8 behavior, not exact identifier matching. Measure the `INV-2041` versus `INV-2099` look-alike case on local Qdrant before relying on exact-ID search. The current test suite covers tenant isolation and BM25 corpus scoping; the purpose-built identifier behavior check remains a gap until real Qdrant is available.
 
@@ -74,3 +74,69 @@ Use `RetrievalOptions` to compare dense, BM25 and hybrid modes; RRF defaults, RR
 ## Verification status
 
 The real-process upload/search/delete smoke, real reranker marker, clean-install matrix, API image offline-start check, full local Qdrant suite, and fixture benchmark are **not run**. Docker Desktop is unavailable on this machine, so local Qdrant and image checks cannot run here. The real embedding marker was attempted and failed because the local model manifest predates the newly recorded query convention; refreshing it was blocked by host network permission (`WinError 10013`) when reaching Hugging Face. No Neon or Qdrant Cloud request was made; Cloud is not configured.
+
+### Local embedding manifest refresh
+
+The stale file is the ignored local artifact `backend/.data/models/embedding/manifest.json`. It records the BGE model name, repository, revision `aa8f8b060edb00e03bfdd08813a2949946c8ba55`, dimension, token limit, license and hashes for the model files. Its revision and file set match the current catalog; it was created before Phase 9 added the query convention fields, so it lacks `query_instruction` and `query_method`. The current verifier requires `query_instruction=""` and `query_method="query_embed"`. The test fails at manifest validation before loading or evaluating the model. This is a metadata-schema staleness, not evidence that the model binary or expected answer is wrong.
+
+On a machine with Hugging Face access, from `backend/` run exactly:
+
+```powershell
+uv run --locked --group worker python scripts/download_embedding_model.py .data/models/embedding
+uv run --locked --group worker pytest -m embed -rs -p no:cacheprovider
+```
+
+The downloader resolves the same pinned repository/revision, recalculates file hashes, writes the manifest using `_manifest_payload` in `src/rag_platform/indexing/embeddings.py`, and runs an offline embedding smoke. The generator in this checkout already writes both new fields, so no source change is needed. If a refreshed manifest still lacks either field, first confirm the command used this Phase 9 checkout; if the generator itself lacks them, fix `_manifest_payload` and the matching `verify_model_manifest` checks together, then regenerate. Do not hand-edit the ignored manifest or weaken the failing test.
+
+## Closing-pass test mapping
+
+Status refers to commands run in this workspace. “Never run” means required real-dependency coverage has not passed here.
+
+| Phase 9 test row | Test mapping | Status / gap |
+| --- | --- | --- |
+| Query handling | `test_query_normalization_and_limits` | Passed in unit run; no explicit log-capture assertion for query rejection. |
+| Query embedding | `test_registered_embedding_models_have_explicit_query_conventions`; `test_real_query_embedding_ranks_its_paraphrased_source_first` | Registry unit test passed. Real test failed at manifest validation before inference; refresh blocked by host network. Collection mismatch lacks a dedicated service test. |
+| Dense and BM25 | `test_retrieval_modes_tenant_filter_and_tenant_bm25_statistics` | Never run here; local Qdrant unavailable. Exact-term/stemming and look-alike ID ranking are not asserted. |
+| Fusion | `test_retrieval_modes_tenant_filter_and_tenant_bm25_statistics` | Never run here. Mode limits and DBSF presence are checked, but no observable RRF `k`/weight ranking change is asserted. |
+| Isolation | `test_retrieval_modes_tenant_filter_and_tenant_bm25_statistics` | Never run here. It covers tenant filters, BM25 score stability and `searchable=false`; demo scope and per-prefetch spy assertions are missing. |
+| PostgreSQL gate | `hydrate_candidates` | No direct test for deleted, superseded, non-ready, missing, payload-tenant mismatch, order, or DB-sourced metadata. Never run. |
+| Reranking | `test_reranker_pair_truncation_is_bounded`; `test_real_minilm_reranks_relevant_chunk_first` | Truncation unit test passed. Real reranker never run: model absent and HF access blocked. Failure-degrade/log-capture test missing. |
+| Context selection | `test_context_selection_deduplicates_and_respects_budget` | Passed in unit run. |
+| Concurrency and limits | `RetrievalOptions.validate`; `RetrievalService._cpu_call` | Semaphore, busy, per-stage timeout, Qdrant-down and liveness tests are missing; never run. |
+| Logs | No test currently | Never run; log-capture coverage is missing. |
+| Images and installs | `test_retrieval_and_api_import_without_worker_only_packages`; CI `api-runtime-smoke` | Import-leak subprocess passed after blocking ONNX and importing both handler parents. All five fresh Python CI syncs failed at package download due WinError 10013; API image check not run (Docker unavailable). |
+| Neon | None | Not run: no Neon access was authorized or configured for this closing pass. |
+
+### Checklist for the local closing pass
+
+- [ ] From `backend/`, refresh the embedding snapshot with `uv run --locked --group worker python scripts/download_embedding_model.py .data/models/embedding`; then run `uv run --locked --group worker pytest -m embed -rs -p no:cacheprovider`.
+- [ ] Download and smoke the reranker: `uv run --locked --group dev python scripts/download_reranker_model.py .data/models/reranker`; then `uv run --locked --group dev pytest -m rerank -rs -p no:cacheprovider`.
+- [ ] Start only this repository's Compose services, then run `uv run --locked --group worker pytest -m qdrant -rs -p no:cacheprovider` and the real API/worker upload-search-delete smoke with local fixture PDFs.
+- [ ] Put fixture-derived, non-sensitive questions in ignored `.data/retrieval-queries.jsonl`, then run `uv run --locked --group worker python -m rag_platform.retrieval.benchmark --tenant <workspace-uuid> .data/retrieval-queries.jsonl`.
+- [ ] Run the API image smoke and record API/worker image sizes from CI or Docker.
+- [ ] Run each Python CI job in its own fresh `.venv-ci-<job>` using the `uv sync --locked --group ...` line shown in `.github/workflows/ci.yml`; remove each environment afterward.
+- [ ] Add and run missing PostgreSQL hydration, concurrency/timeout, log-content, exact-identifier, and observable RRF-parameter tests before closing all section 5 gaps.
+- [ ] Do not run Neon or Qdrant Cloud checks unless separately authorized; Qdrant Cloud remains not configured.
+
+### Fresh Python CI install results
+
+For each Python CI job, I set `UV_PROJECT_ENVIRONMENT=.venv-ci-<job>`, ran its exact `uv sync --locked --group ...` command using the repo-local cache, then removed that environment. Every sync failed before its job commands because package downloads were denied by the host (`WinError 10013`). No `.venv-ci-*` directory remains.
+
+| Job | Sync attempted | Result |
+| --- | --- | --- |
+| `db-tests` | `uv sync --locked --group worker` | Failed fetching a worker dependency (`setuptools` through torch); provisioning, migrations and db tests not run. |
+| `quality` | `uv sync --locked --group worker` | Failed fetching `httpcore2` through FastEmbed; lock policy, Ruff, mypy and pytest job commands not run in the fresh env. |
+| `index-tests` | `uv sync --locked --group worker` | Failed fetching `psycopg-binary`; Qdrant tests not run. |
+| `ingestion-tests` | `uv sync --locked --group worker` | Failed fetching `docling-parse`; model download and ingest/embed commands not run. |
+| `reranker-tests` | `uv sync --locked --group dev` | Failed fetching `moto`; reranker download/test commands not run. |
+| `frontend` | npm, no uv group | Not run; clean `npm ci` needs network. |
+| `api-runtime-smoke`, `image`, `worker-import-smoke` | Docker Buildx | Not run; Docker Desktop daemon unavailable. |
+| `secrets` | Gitleaks download | Not run; pinned binary download needs network. |
+
+The import-leak test did run separately in the existing `.venv` after the required additions: `python -m pytest tests/test_retrieval.py -m unit -k import_without_worker_only_packages -q -p no:cacheprovider` — **1 passed**.
+
+## Dependencies, licenses and Phase 10 hooks
+
+No Python package or version was added in Phase 9. Existing `fastembed==0.10.0` and `qdrant-client==1.20.1` moved from worker-only to project dependencies so the API can retrieve. Both are Apache-2.0. Docling, PyTorch and torchvision stay worker-only. The embedding artifacts are BGE-small (`BAAI/bge-small-en-v1.5`, MIT) and the optional MiniLM embedding alternative (`sentence-transformers/all-MiniLM-L6-v2`, Apache-2.0). The cross-encoder is `Xenova/ms-marco-MiniLM-L-6-v2`, revision `be0fb93af24801c30a71ed9d4162120437ec16fd`, Apache-2.0. Package pins did not change and the existing 14-day lock cutoff remains active; model revisions are immutable pins.
+
+For Phase 10, use `RetrievalOptions` to compare hybrid/dense/BM25; RRF default, RRF `k`/weights and DBSF; MiniLM/none; candidate depths; and final chunk/token budgets. Keep fixture-derived labelled queries local. Run each option set through `RetrievalService.retrieve` on the same tenant and corpus, compare supporting pages, then compare `RetrievalDiagnostics` counts, per-stage timings and reranker degradation flags. Benchmark concurrency 1/2/4 separately from relevance. Do not add generation, prompts, citations, abstention, traces or an HTTP endpoint in Phase 9.
