@@ -68,8 +68,6 @@ def test_worker_settings_rejects_insecure_nonlocal_database_url() -> None:
             qdrant_url="https://qdrant.example",
             qdrant_api_key=SecretStr("private-test-key"),
             worker_database_url=SecretStr("postgresql+psycopg://worker:secret@db/app"),
-            qdrant_url="https://qdrant.example",
-            qdrant_api_key=SecretStr("test-placeholder"),
         )
 
 
