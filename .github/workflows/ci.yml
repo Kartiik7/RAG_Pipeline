@@ -141,7 +141,7 @@ jobs:
       - run: uv run --locked --group worker ruff check src tests
       - run: uv run --locked --group worker ruff format --check src tests
       - run: uv run --locked --group worker mypy src tests
-      - run: uv run --locked --group worker pytest -m "not ingest and not embed and not qdrant and not qdrant_cloud"
+      - run: uv run --locked --group worker pytest -m "not ingest and not embed and not qdrant and not qdrant_cloud and not rerank"
 
   index-tests:
     name: Qdrant index tests
@@ -217,7 +217,7 @@ jobs:
           enable-cache: true
       - run: uv sync --locked --group dev
       - run: uv run --locked --group dev python scripts/download_reranker_model.py .data/models/reranker
-      - run: uv run --locked --group dev pytest -m rerank -rs -p no:cacheprovider
+      - run: uv run --locked --group dev pytest -m rerank -rs -p no:cacheprovider --ignore=tests/test_ingestion.py
 
   api-runtime-smoke:
     name: API offline runtime smoke

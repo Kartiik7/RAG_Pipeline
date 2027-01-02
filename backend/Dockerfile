@@ -37,6 +37,7 @@ USER app:app
 FROM runtime-base AS api
 ENV HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1 \
+    PYTHONPATH=/app/src \
     EMBEDDING_MODEL_PATH=/opt/models/embedding \
     RERANKER_MODEL_PATH=/opt/models/reranker
 COPY --from=api-builder /opt/venv /opt/venv
