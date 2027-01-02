@@ -40,7 +40,7 @@ def download_reranker(model_path: Path) -> None:
         for filename in RERANKER_FILES:
             source = snapshot / filename
             if not source.is_file():
-                raise ValueError("Pinned reranker snapshot is incomplete.")
+                raise ValueError(f"Pinned reranker snapshot is missing {filename}.")
             destination = model_path / filename
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, destination)

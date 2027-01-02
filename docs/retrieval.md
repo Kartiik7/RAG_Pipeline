@@ -42,7 +42,7 @@ Dense-only and BM25-only modes are supported for ablations. A timeout, unavailab
 
 ## Models and known tokenization behavior
 
-The BGE registry entry pins the collection model and explicitly uses FastEmbed's `query_embed` method with no query instruction; document chunks use `passage_embed`. The alternate MiniLM embedding entry has the same explicit query method and is intended for collection/model ablations. These conventions were checked against installed FastEmbed 0.10.0 source: `fastembed/text/onnx_embedding.py` (model descriptions), `fastembed/text/text_embedding.py` (`query_embed`/`passage_embed`), and this repo's `indexing/embeddings.py` (`FastEmbedder._embed`). FastEmbed describes BGE prefixes as “not so necessary”; this implementation uses none. It describes `sentence-transformers/all-MiniLM-L6-v2` prefixes as “not necessary”; this implementation uses none. The cross-encoder is `Xenova/ms-marco-MiniLM-L-6-v2` at revision `be0fb93af24801c30a71ed9d4162120437ec16fd`, loaded by FastEmbed ONNX from baked files as a query/document pair scorer. Runtime model downloads are disabled.
+The BGE registry entry pins the collection model and explicitly uses FastEmbed's `query_embed` method with no query instruction; document chunks use `passage_embed`. The alternate MiniLM embedding entry has the same explicit query method and is intended for collection/model ablations. These conventions were checked against installed FastEmbed 0.10.0 source: `fastembed/text/onnx_embedding.py` (model descriptions), `fastembed/text/text_embedding.py` (`query_embed`/`passage_embed`), and this repo's `indexing/embeddings.py` (`FastEmbedder._embed`). FastEmbed describes BGE prefixes as “not so necessary”; this implementation uses none. It describes `sentence-transformers/all-MiniLM-L6-v2` prefixes as “not necessary”; this implementation uses none. The cross-encoder is `Xenova/ms-marco-MiniLM-L-6-v2` at revision `e746e4abf0750f080e1e996a20dfcb32482661f2`, loaded by FastEmbed ONNX from baked files as a query/document pair scorer. Runtime model downloads are disabled.
 
 The full-text tokenizer is Qdrant's word tokenizer, so hyphenated identifiers such as `INV-2041` are split into words. This is a known Phase 8 behavior, not exact identifier matching. Measure the `INV-2041` versus `INV-2099` look-alike case on local Qdrant before relying on exact-ID search. The current test suite covers tenant isolation and BM25 corpus scoping; the purpose-built identifier behavior check remains a gap until real Qdrant is available.
 
@@ -74,6 +74,10 @@ Use `RetrievalOptions` to compare dense, BM25 and hybrid modes; RRF defaults, RR
 ## Verification status
 
 The real-process upload/search/delete smoke, real reranker marker, clean-install matrix, API image offline-start check, full local Qdrant suite, and fixture benchmark are **not run**. Docker Desktop is unavailable on this machine, so local Qdrant and image checks cannot run here. The real embedding marker was attempted and failed because the local model manifest predates the newly recorded query convention; refreshing it was blocked by host network permission (`WinError 10013`) when reaching Hugging Face. No Neon or Qdrant Cloud request was made; Cloud is not configured.
+
+### Reranker snapshot pin
+
+The first reranker revision (`be0fb93af24801c30a71ed9d4162120437ec16fd`) contains repository metadata but not the model files FastEmbed requires. The pin now targets `e746e4abf0750f080e1e996a20dfcb32482661f2`, where the expected `onnx/model.onnx` is present. If downloading this revision still reports an incomplete snapshot, the downloader now names the missing expected file; do not weaken verification or substitute another model source. See the [pinned model revision](https://huggingface.co/Xenova/ms-marco-MiniLM-L-6-v2/tree/e746e4abf0750f080e1e996a20dfcb32482661f2).
 
 ### Local embedding manifest refresh
 
@@ -134,6 +138,8 @@ For each Python CI job, I set `UV_PROJECT_ENVIRONMENT=.venv-ci-<job>`, ran its e
 | `secrets` | Gitleaks download | Not run; pinned binary download needs network. |
 
 The import-leak test did run separately in the existing `.venv` after the required additions: `python -m pytest tests/test_retrieval.py -m unit -k import_without_worker_only_packages -q -p no:cacheprovider` — **1 passed**.
+
+On this Windows machine, pytest's default `%LOCALAPPDATA%\Temp\pytest-of-<user>` was denied by the OS. Use a repository-local base temp directory for the full suite and each marker: append `--basetemp=.pytest-tmp-phase9` to the pytest command from `backend/`. The directory is ignored by `.gitignore`. The provider-settings tests now clear OAuth values from the loaded `.env`; the production app test supplies its required HTTPS Qdrant URL and key explicitly.
 
 ## Dependencies, licenses and Phase 10 hooks
 

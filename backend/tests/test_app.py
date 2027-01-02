@@ -69,6 +69,13 @@ def test_auth_settings_validate_provider_and_public_origin(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
+    for name in (
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "GITHUB_CLIENT_ID",
+        "GITHUB_CLIENT_SECRET",
+    ):
+        monkeypatch.delenv(name, raising=False)
     settings = Settings(environment="test")
     assert settings.public_base_url == "http://localhost:8000"
     assert settings.enabled_providers == ()
@@ -80,6 +87,8 @@ def test_auth_settings_validate_provider_and_public_origin(
         environment="production",
         database_url=SecretStr("postgresql+psycopg://user:pass@db.example/app?sslmode=require"),
         public_base_url="https://app.example/",
+        qdrant_url="https://qdrant.example",
+        qdrant_api_key=SecretStr("test-qdrant-key"),
         google_client_id="google-client",
         google_client_secret=SecretStr("test-provider-secret"),
         trusted_proxy_cidrs="10.0.0.0/8, 2001:db8::/32",
@@ -166,7 +175,16 @@ async def test_startup_logs_windows_event_loop_fix_when_database_is_configured(
 
 
 @pytest.mark.asyncio
-async def test_session_without_cookie_is_anonymous_even_when_database_is_down() -> None:
+async def test_session_without_cookie_is_anonymous_even_when_database_is_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in (
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "GITHUB_CLIENT_ID",
+        "GITHUB_CLIENT_SECRET",
+    ):
+        monkeypatch.delenv(name, raising=False)
     async with AsyncClient(
         transport=ASGITransport(app=create_app(Settings(environment="test"))),
         base_url="http://testserver",
@@ -183,7 +201,16 @@ async def test_session_without_cookie_is_anonymous_even_when_database_is_down() 
 
 
 @pytest.mark.asyncio
-async def test_auth_disabled_provider_is_generic_and_uncacheable() -> None:
+async def test_auth_disabled_provider_is_generic_and_uncacheable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in (
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "GITHUB_CLIENT_ID",
+        "GITHUB_CLIENT_SECRET",
+    ):
+        monkeypatch.delenv(name, raising=False)
     async with AsyncClient(
         transport=ASGITransport(app=create_app(Settings(environment="test"))),
         base_url="http://testserver",
@@ -388,6 +415,8 @@ async def test_production_disables_docs_and_openapi() -> None:
                     "postgresql+psycopg://user:pass@localhost/db?sslmode=require"
                 ),
                 public_base_url="https://app.example",
+                qdrant_url="https://qdrant.example",
+                qdrant_api_key=SecretStr("test-qdrant-key"),
                 google_client_id="google-client",
                 google_client_secret=SecretStr("test-provider-secret"),
                 blob_store="oci",

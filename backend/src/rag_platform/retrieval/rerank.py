@@ -11,7 +11,7 @@ from rag_platform.retrieval.types import RetrievalChunk
 
 RERANKER_NAME = "Xenova/ms-marco-MiniLM-L-6-v2"
 RERANKER_REPOSITORY = "Xenova/ms-marco-MiniLM-L-6-v2"
-RERANKER_REVISION = "be0fb93af24801c30a71ed9d4162120437ec16fd"
+RERANKER_REVISION = "e746e4abf0750f080e1e996a20dfcb32482661f2"
 RERANKER_LICENSE = "Apache-2.0"
 RERANKER_TOKEN_LIMIT = 512
 RERANKER_FILES = (
